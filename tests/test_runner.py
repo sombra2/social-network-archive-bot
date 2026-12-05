@@ -14,7 +14,7 @@ from ig_reels_bot.state import StateStore
 def test_caption_format() -> None:
     reel = ReelInfo(username="perfectunion", shortcode="DgjBgrYPtNV", pk="4045083533956272981")
     assert reel.format_caption() == (
-        "👤 @perfectunion 🔗 https://www.instagram.com/reel/DgjBgrYPtNV/"
+        "👤 @perfectunion\n🔗 https://www.instagram.com/reel/DgjBgrYPtNV/"
     )
 
 
@@ -56,7 +56,7 @@ def test_run_check_cycle_posts_and_cleans_up(tmp_path: Path) -> None:
     assert summary.posted[0].shortcode == "DgjBgrYPtNV"
     tg.send_video.assert_called_once_with(
         video_path=video_file,
-        caption="👤 @perfectunion 🔗 https://www.instagram.com/reel/DgjBgrYPtNV/",
+        caption="👤 @perfectunion\n🔗 https://www.instagram.com/reel/DgjBgrYPtNV/",
         width=1080,
         height=1920,
         duration=30,

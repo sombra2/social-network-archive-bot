@@ -27,4 +27,4 @@ class ReelInfo:
 
     def format_caption(self) -> str:
         """Format the Telegram caption in the exact requested style."""
-        return f"👤 @{self.username} 🔗 {self.url}"
+        return f"👤 @{self.username}\n🔗 {self.url}"

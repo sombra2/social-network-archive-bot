@@ -7,7 +7,8 @@
 Monitors a list of Instagram accounts for new **Reels**, downloads the video with `yt-dlp`, converts non-H.264 streams (such as VP9) to Telegram-ready H.264/AAC MP4 with `ffmpeg`, and uploads them to your Telegram group with the caption:
 
 ```text
-👤 @accounthandle 🔗 https://www.instagram.com/reel/<shortcode>/
+👤 @accounthandle
+🔗 https://www.instagram.com/reel/<shortcode>/
 ```
 
 ---
