@@ -1,0 +1,180 @@
+# Instagram Reels to Telegram Bot
+
+[![CI](https://github.com/OWNER/ig-reels-telegram-bot/actions/workflows/ci.yml/badge.svg)](https://github.com/OWNER/ig-reels-telegram-bot/actions/workflows/ci.yml)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
+Monitors a list of Instagram accounts for new **Reels**, downloads the video with `yt-dlp`, converts non-H.264 streams (such as VP9) to Telegram-ready H.264/AAC MP4 with `ffmpeg`, and uploads them to your Telegram group with the caption:
+
+```text
+👤 @accounthandle 🔗 https://www.instagram.com/reel/<shortcode>/
+```
+
+---
+
+## Features
+
+- **First-run friendly**: When an account has never been seen before, downloads and posts only its **latest** Reel.
+- **Pinned-reel safe**: Orders Reels chronologically by Instagram's numeric media ID (`pk`), so old pinned Reels do not shadow newly published Reels.
+- **Easy account management**:
+  - Edit `accounts.txt` directly,
+  - Use the CLI (`python bot.py add @handle`, `remove`, `list`), or
+  - Manage accounts right inside your Telegram group when running in daemon mode (`/add`, `/remove`, `/list`, `/check`).
+- **Telegram-ready video**: Automatically probes with `ffprobe`, transcodes VP9/AV1 to H.264/AAC (`+faststart`) for smooth playback on iOS/Android/Desktop, respects Telegram's 50 MB Bot API upload limit, and deletes temporary files after upload.
+- **GitHub-ready**: Includes CI (`ruff` + `pytest`), an optional scheduled GitHub Actions workflow, Dependabot config, issue/PR templates, and a `Dockerfile`.
+
+---
+
+## Initial Monitored Accounts
+
+Pre-configured in [`accounts.txt`](accounts.txt):
+
+- `@gormtheold25`
+- `@alimcforever`
+- `@pissedmagistus`
+- `@perfectunion`
+- `@senex__official`
+- `@lordcatherinethegreat`
+- `@lemme_draw_you`
+- `@pano.dime`
+
+---
+
+## Quick Start (Local)
+
+### 1. Prerequisites
+
+- **Python 3.11+**
+- **ffmpeg / ffprobe** (recommended for merging/transcoding to H.264 MP4):
+  ```bash
+  # macOS
+  brew install ffmpeg
+  # Ubuntu / Debian
+  sudo apt install ffmpeg
+  ```
+
+### 2. Install
+
+```bash
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+```
+
+### 3. Configure Telegram Credentials
+
+1. Create a bot with [@BotFather](https://t.me/BotFather) and copy the bot token.
+2. Add the bot to your target Telegram group (make it admin if the group restricts bot posting).
+3. Find the group `chat_id` (usually a negative number like `-1001234567890`). You can send a message in the group and inspect `https://api.telegram.org/bot<YOUR_TOKEN>/getUpdates`, or use a bot like `@RawDataBot`.
+4. Copy `.env.example` to `.env` and fill in your credentials:
+
+```bash
+cp .env.example .env
+```
+
+```env
+TELEGRAM_BOT_TOKEN=123456789:ABC...
+TELEGRAM_CHAT_ID=-1001234567890
+```
+
+Verify your setup:
+
+```bash
+python bot.py verify
+```
+
+### 4. Run
+
+Run a dry-run first (fetches latest Reels without downloading or sending to Telegram):
+
+```bash
+python bot.py check --dry-run
+```
+
+Run a real one-shot check (great for `cron` or `launchd`):
+
+```bash
+python bot.py check
+```
+
+Or run continuously as a bot (checks every `CHECK_INTERVAL_MINUTES` and listens for `/add`, `/remove`, `/list`, `/check` commands in Telegram):
+
+```bash
+python bot.py run
+```
+
+---
+
+## Managing Accounts
+
+### Via CLI
+
+```bash
+python bot.py add @newaccount
+python bot.py add https://www.instagram.com/anotheraccount/reels/
+python bot.py remove @oldaccount
+python bot.py list
+```
+
+### Via Telegram (while `python bot.py run` is active)
+
+Send commands inside your configured Telegram group (or restrict to specific user IDs via `TELEGRAM_ADMIN_IDS` in `.env`):
+
+- `/add @handle1 @handle2` — add account(s) and check immediately
+- `/remove @handle` — stop monitoring an account
+- `/list` — list all monitored accounts and their last posted Reel
+- `/check` — trigger an immediate check cycle
+- `/help` — show command help
+
+---
+
+## Note on Restricted / Age-Gated Accounts (`cookies.txt`)
+
+Instagram allows anonymous access to most public accounts, **but** age-gated, sensitive, or login-walled accounts (and requests from datacenter IPs like GitHub Actions) may return empty data when unauthenticated.
+
+If any account logs a warning such as *"login-walled, age-gated, private, or does not exist"*:
+
+1. Export Netscape-format cookies from a logged-in Instagram session in your browser (for example using a browser extension like *Get cookies.txt LOCALLY* — ideally from a dedicated/secondary account).
+2. Save the file as `cookies.txt` in the project root (it is gitignored by default) or set `IG_COOKIES_FILE=/path/to/cookies.txt` in `.env`.
+
+---
+
+## Running on GitHub Actions (Optional)
+
+This repository includes [`.github/workflows/check-reels.yml`](.github/workflows/check-reels.yml), which can run on a 30-minute cron schedule and commit `data/state.json` updates back to the repo:
+
+1. Push this project to GitHub.
+2. Under **Settings → Secrets and variables → Actions**:
+   - Add **Secrets**: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, and (strongly recommended for datacenter IPs) `IG_COOKIES_TXT`.
+   - Add **Variable**: `ENABLE_REELS_CRON` = `true` (kept off by default so cron runs don't fail before secrets are added).
+3. You can also trigger a manual run anytime from the **Actions** tab via **Run workflow**.
+
+> **Tip:** Instagram aggressively rate-limits cloud/datacenter IPs without cookies. For the highest reliability without `cookies.txt`, running locally (`python bot.py run` or via `launchd`/Docker on a home connection) works best.
+
+---
+
+## Running with Docker
+
+```bash
+docker build -t ig-reels-telegram-bot .
+docker run -d --name ig-reels-bot \
+  --restart unless-stopped \
+  --env-file .env \
+  -v "$(pwd)/accounts.txt:/app/accounts.txt" \
+  -v "$(pwd)/data:/app/data" \
+  ig-reels-telegram-bot
+```
+
+---
+
+## Development
+
+```bash
+pip install -r requirements-dev.txt
+ruff check src tests bot.py
+pytest -v
+```
+
+## License
+
+[MIT](LICENSE)

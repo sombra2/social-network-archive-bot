@@ -1,0 +1,13 @@
+# Instagram accounts to monitor for new Reels (one handle per line).
+# Leading '@' and blank lines / comments are ignored.
+# You can also manage this list via CLI (`python bot.py add @handle`)
+# or Telegram commands (`/add @handle`) when running in daemon mode.
+
+@gormtheold25
+@alimcforever
+@pissedmagistus
+@perfectunion
+@senex__official
+@lordcatherinethegreat
+@lemme_draw_you
+@pano.dime

@@ -1,0 +1,62 @@
+name: Check Instagram Reels
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Runs every 30 minutes once repository variable ENABLE_REELS_CRON=true is set
+    - cron: "*/30 * * * *"
+
+permissions:
+  contents: write
+
+jobs:
+  check-reels:
+    if: ${{ github.event_name == 'workflow_dispatch' || vars.ENABLE_REELS_CRON == 'true' }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Write optional Instagram cookies
+        if: ${{ secrets.IG_COOKIES_TXT != '' }}
+        env:
+          IG_COOKIES_TXT: ${{ secrets.IG_COOKIES_TXT }}
+        run: |
+          printf '%s\n' "$IG_COOKIES_TXT" > cookies.txt
+
+      - name: Check accounts and post new Reels
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          IG_COOKIES_FILE: ${{ secrets.IG_COOKIES_TXT != '' && 'cookies.txt' || '' }}
+        run: |
+          python bot.py check
+
+      - name: Clean up temporary cookies file
+        if: always()
+        run: rm -f cookies.txt
+
+      - name: Persist updated state.json
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git diff --quiet data/state.json; then
+            git add data/state.json
+            git commit -m "chore: update last posted reels state [skip ci]"
+            git push
+          fi
