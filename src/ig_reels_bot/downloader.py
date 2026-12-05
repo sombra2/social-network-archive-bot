@@ -174,6 +174,7 @@ def download_reel(
             ) from exc
 
         if not video_path.exists() or video_path.stat().st_size > max_bytes:
+            video_path.unlink(missing_ok=True)
             raise ReelDownloadError(
                 f"Reel {reel.url} exceeds Telegram's {max_video_mb:.0f} MB upload limit."
             )

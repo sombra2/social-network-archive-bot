@@ -197,8 +197,13 @@ def _check_accounts(
                 summary.errors[username] = str(exc)
                 break
             finally:
-                if video_path and not settings.keep_downloads:
-                    video_path.unlink(missing_ok=True)
+                if not settings.keep_downloads:
+                    if video_path:
+                        video_path.unlink(missing_ok=True)
+                    for leftover in settings.downloads_dir.glob(
+                        f"{reel.username}_{reel.shortcode}*"
+                    ):
+                        leftover.unlink(missing_ok=True)
 
     return summary
 
