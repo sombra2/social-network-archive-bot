@@ -15,6 +15,7 @@ venv/
 !.env.example
 cookies.txt
 *.cookies.txt
+data/*.lock
 data/downloads/
 logs/
 *.log

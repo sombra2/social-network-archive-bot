@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  macOS launchd template (recommended over cron on macOS because it handles sleep/wake).
+  1. Replace /PATH/TO/ig-reels-telegram-bot with your actual repo path.
+  2. Copy to ~/Library/LaunchAgents/com.igreels.bot.plist
+  3. Load with: launchctl load ~/Library/LaunchAgents/com.igreels.bot.plist
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.igreels.bot</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>/PATH/TO/ig-reels-telegram-bot/scripts/run_check.sh</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>/PATH/TO/ig-reels-telegram-bot</string>
+
+    <!-- Run every 1800 seconds (30 minutes) -->
+    <key>StartInterval</key>
+    <integer>1800</integer>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    </dict>
+</dict>
+</plist>

@@ -97,11 +97,41 @@ Run a real one-shot check (great for `cron` or `launchd`):
 python bot.py check
 ```
 
-Or run continuously as a bot (checks every `CHECK_INTERVAL_MINUTES` and listens for `/add`, `/remove`, `/list`, `/check` commands in Telegram):
+Or run continuously as a bot (checks every `CHECK_INTERVAL_MINUTES` and listens for `/add`, `/remove`, `/list`, `/check` commands in real time):
 
 ```bash
 python bot.py run
 ```
+
+---
+
+## Running on Cron or macOS `launchd` (Recommended)
+
+Running `bot.py check` on a schedule is more reliable than keeping a long-lived Python daemon running—each invocation starts fresh, acquires a non-blocking lock (`data/state.lock`) so overlapping runs never collide, processes any queued Telegram `/add`, `/remove`, or `/list` commands sent since the last run, checks all accounts, and exits cleanly.
+
+### Option A: `cron` (macOS / Linux)
+
+Use the included cron-safe wrapper [`scripts/run_check.sh`](scripts/run_check.sh) (which ensures Homebrew `ffmpeg`/`ffprobe` are on `PATH` and logs to `logs/cron.log`):
+
+```bash
+crontab -e
+```
+
+Add a line to check every 30 minutes (replace `/path/to/ig-reels-telegram-bot` with your repo path):
+
+```cron
+*/30 * * * * /path/to/ig-reels-telegram-bot/scripts/run_check.sh
+```
+
+> Pass `--no-commands` if you do not want `check` to drain queued Telegram commands (`scripts/run_check.sh --no-commands`).
+
+### Option B: macOS `launchd` (Survives Mac Sleep/Wake)
+
+1. Copy [`deploy/com.igreels.bot.plist.example`](deploy/com.igreels.bot.plist.example) to `~/Library/LaunchAgents/com.igreels.bot.plist` and replace `/PATH/TO/ig-reels-telegram-bot` with your actual path.
+2. Load it:
+   ```bash
+   launchctl load ~/Library/LaunchAgents/com.igreels.bot.plist
+   ```
 
 ---
 
@@ -116,14 +146,14 @@ python bot.py remove @oldaccount
 python bot.py list
 ```
 
-### Via Telegram (while `python bot.py run` is active)
+### Via Telegram (in both `run` mode and `cron` mode)
 
 Send commands inside your configured Telegram group (or restrict to specific user IDs via `TELEGRAM_ADMIN_IDS` in `.env`):
 
-- `/add @handle1 @handle2` — add account(s) and check immediately
+- `/add @handle1 @handle2` — add account(s) (processed immediately in `run` mode, or at the start of the next `cron` run)
 - `/remove @handle` — stop monitoring an account
 - `/list` — list all monitored accounts and their last posted Reel
-- `/check` — trigger an immediate check cycle
+- `/check` — trigger an immediate check cycle (`run` mode)
 - `/help` — show command help
 
 ---

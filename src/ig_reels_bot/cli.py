@@ -53,6 +53,11 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="accounts",
         help="Only check specific handle(s) (repeatable).",
     )
+    check_p.add_argument(
+        "--no-commands",
+        action="store_true",
+        help="Skip processing queued Telegram /add, /remove, /list commands before checking.",
+    )
 
     run_p = sub.add_parser("run", help="Run continuously on CHECK_INTERVAL_MINUTES.")
     run_p.add_argument(
@@ -137,6 +142,7 @@ def main(argv: list[str] | None = None) -> int:
             state,
             dry_run=args.dry_run,
             only_accounts=args.accounts,
+            process_commands=not args.no_commands,
         )
         print(
             f"Done: checked={summary.checked}, posted={len(summary.posted)}, "

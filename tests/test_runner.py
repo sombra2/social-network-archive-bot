@@ -7,7 +7,7 @@ from ig_reels_bot.accounts import load_accounts
 from ig_reels_bot.config import Settings
 from ig_reels_bot.downloader import DownloadedVideo
 from ig_reels_bot.models import ReelInfo
-from ig_reels_bot.runner import _handle_command_message, run_check_cycle
+from ig_reels_bot.runner import _handle_command_message, _nonblocking_lock, run_check_cycle
 from ig_reels_bot.state import StateStore
 
 
@@ -119,3 +119,63 @@ def test_telegram_commands_add_remove_list(tmp_path: Path) -> None:
         is False
     )
     assert load_accounts(accounts_file) == ["perfectunion"]
+
+
+def test_run_check_cycle_skips_when_locked(tmp_path: Path) -> None:
+    accounts_file = tmp_path / "accounts.txt"
+    accounts_file.write_text("@perfectunion\n", encoding="utf-8")
+    settings = Settings(
+        base_dir=tmp_path,
+        telegram_bot_token="123:abc",
+        telegram_chat_id="-100999",
+        accounts_file=accounts_file,
+        state_file=tmp_path / "state.json",
+        downloads_dir=tmp_path / "downloads",
+    )
+    state = StateStore(settings.state_file)
+    fetcher = MagicMock()
+    tg = MagicMock()
+
+    with _nonblocking_lock(settings.state_file.with_suffix(".lock")) as acquired:
+        assert acquired is True
+        summary = run_check_cycle(settings, state, fetcher=fetcher, telegram=tg)
+
+    assert summary.checked == 0
+    fetcher.fetch_reels.assert_not_called()
+
+
+def test_run_check_cycle_drains_queued_commands_in_cron_mode(tmp_path: Path) -> None:
+    accounts_file = tmp_path / "accounts.txt"
+    accounts_file.write_text("", encoding="utf-8")
+    settings = Settings(
+        base_dir=tmp_path,
+        telegram_bot_token="123:abc",
+        telegram_chat_id="-100999",
+        accounts_file=accounts_file,
+        state_file=tmp_path / "state.json",
+        downloads_dir=tmp_path / "downloads",
+        request_delay_seconds=0.0,
+    )
+    state = StateStore(settings.state_file)
+    fetcher = MagicMock()
+    fetcher.fetch_reels.return_value = []
+    tg = MagicMock()
+    tg.get_updates.return_value = [
+        {
+            "update_id": 42,
+            "message": {"chat": {"id": -100999}, "from": {"id": 1}, "text": "/add @freshhandle"},
+        }
+    ]
+
+    summary = run_check_cycle(
+        settings,
+        state,
+        process_commands=True,
+        fetcher=fetcher,
+        telegram=tg,
+    )
+
+    assert load_accounts(accounts_file) == ["freshhandle"]
+    assert state.telegram_update_offset == 43
+    assert summary.checked == 1
+    fetcher.fetch_reels.assert_called_once_with("freshhandle")

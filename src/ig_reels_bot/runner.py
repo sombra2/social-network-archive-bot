@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import logging
 import random
 import signal
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -30,12 +33,58 @@ class CheckSummary:
     errors: dict[str, str] = field(default_factory=dict)
 
 
+@contextlib.contextmanager
+def _nonblocking_lock(lock_file: Path) -> Iterator[bool]:
+    """Acquire an exclusive non-blocking file lock to prevent overlapping cron runs."""
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    fh = lock_file.open("a+", encoding="utf-8")
+    acquired = False
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        acquired = True
+    except BlockingIOError:
+        acquired = False
+    try:
+        yield acquired
+    finally:
+        if acquired:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        fh.close()
+
+
+def process_pending_commands(
+    settings: Settings,
+    state: StateStore,
+    tg: TelegramClient,
+    *,
+    timeout: int = 0,
+) -> bool:
+    """Drain pending Telegram commands. Returns True if an immediate check was requested."""
+    try:
+        updates = tg.get_updates(offset=state.telegram_update_offset, timeout=timeout)
+    except (TelegramAPIError, Exception) as exc:
+        logger.warning("Telegram getUpdates error: %s", exc)
+        return False
+
+    trigger_check = False
+    for update in updates:
+        update_id = int(update.get("update_id", 0))
+        if update_id >= state.telegram_update_offset:
+            state.telegram_update_offset = update_id + 1
+            state.save()
+        msg = update.get("message")
+        if isinstance(msg, dict) and _handle_command_message(msg, settings, state, tg):
+            trigger_check = True
+    return trigger_check
+
+
 def run_check_cycle(
     settings: Settings,
     state: StateStore,
     *,
     dry_run: bool = False,
     only_accounts: list[str] | None = None,
+    process_commands: bool = False,
     fetcher: InstagramFetcher | None = None,
     telegram: TelegramClient | None = None,
 ) -> CheckSummary:
@@ -43,20 +92,45 @@ def run_check_cycle(
     if not dry_run:
         settings.validate_telegram()
 
-    accounts = (
-        [normalize_handle(a) for a in only_accounts]
-        if only_accounts
-        else load_accounts(settings.accounts_file)
-    )
     summary = CheckSummary()
-    if not accounts:
-        logger.warning("No accounts configured in %s", settings.accounts_file)
-        return summary
+    lock_path = settings.state_file.with_suffix(".lock")
+    with _nonblocking_lock(lock_path) as acquired:
+        if not acquired:
+            logger.warning("Another check cycle is already running (%s); skipping.", lock_path)
+            return summary
 
-    ig = fetcher or InstagramFetcher(cookies_file=settings.cookies_file)
-    tg = telegram or (
-        None if dry_run else TelegramClient(settings.telegram_bot_token, settings.telegram_chat_id)
-    )
+        ig = fetcher or InstagramFetcher(cookies_file=settings.cookies_file)
+        tg = telegram or (
+            None
+            if dry_run
+            else TelegramClient(settings.telegram_bot_token, settings.telegram_chat_id)
+        )
+
+        if process_commands and not dry_run and tg is not None:
+            process_pending_commands(settings, state, tg, timeout=0)
+
+        accounts = (
+            [normalize_handle(a) for a in only_accounts]
+            if only_accounts
+            else load_accounts(settings.accounts_file)
+        )
+        if not accounts:
+            logger.warning("No accounts configured in %s", settings.accounts_file)
+            return summary
+
+        return _check_accounts(settings, state, accounts, ig, tg, dry_run=dry_run)
+
+
+def _check_accounts(
+    settings: Settings,
+    state: StateStore,
+    accounts: list[str],
+    ig: InstagramFetcher,
+    tg: TelegramClient | None,
+    *,
+    dry_run: bool,
+) -> CheckSummary:
+    summary = CheckSummary()
 
     for idx, username in enumerate(accounts):
         if idx > 0 and settings.request_delay_seconds > 0:
@@ -265,22 +339,5 @@ def run_daemon(settings: Settings, state: StateStore, *, listen_commands: bool =
             continue
 
         poll_timeout = min(15, max(1, int(next_check_at - time.monotonic())))
-        try:
-            updates = tg.get_updates(offset=state.telegram_update_offset, timeout=poll_timeout)
-        except (TelegramAPIError, Exception) as exc:
-            logger.warning("Telegram getUpdates error: %s", exc)
-            time.sleep(5)
-            continue
-
-        trigger_check = False
-        for update in updates:
-            update_id = int(update.get("update_id", 0))
-            if update_id >= state.telegram_update_offset:
-                state.telegram_update_offset = update_id + 1
-                state.save()
-            msg = update.get("message")
-            if isinstance(msg, dict) and _handle_command_message(msg, settings, state, tg):
-                trigger_check = True
-
-        if trigger_check:
+        if process_pending_commands(settings, state, tg, timeout=poll_timeout):
             next_check_at = 0.0
