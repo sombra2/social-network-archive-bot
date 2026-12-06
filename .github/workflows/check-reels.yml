@@ -33,17 +33,17 @@ jobs:
           pip install -r requirements.txt
 
       - name: Write optional Instagram cookies
-        if: ${{ secrets.IG_COOKIES_TXT != '' }}
         env:
           IG_COOKIES_TXT: ${{ secrets.IG_COOKIES_TXT }}
         run: |
-          printf '%s\n' "$IG_COOKIES_TXT" > cookies.txt
+          if [ -n "$IG_COOKIES_TXT" ]; then
+            printf '%s\n' "$IG_COOKIES_TXT" > cookies.txt
+          fi
 
       - name: Check accounts and post new Reels
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          IG_COOKIES_FILE: ${{ secrets.IG_COOKIES_TXT != '' && 'cookies.txt' || '' }}
         run: |
           python bot.py check
 
