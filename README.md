@@ -1,6 +1,6 @@
 # Instagram Reels to Telegram Bot
 
-[![CI](https://github.com/OWNER/ig-reels-telegram-bot/actions/workflows/ci.yml/badge.svg)](https://github.com/OWNER/ig-reels-telegram-bot/actions/workflows/ci.yml)
+[![CI](https://github.com/sombra2/social-network-archive-bot/actions/workflows/ci.yml/badge.svg)](https://github.com/sombra2/social-network-archive-bot/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
