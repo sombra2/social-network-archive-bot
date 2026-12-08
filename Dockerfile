@@ -9,7 +9,8 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY pyproject.toml bot.py accounts.txt ./
+COPY pyproject.toml bot.py accounts.txt.example ./
+RUN cp accounts.txt.example accounts.txt
 COPY src/ ./src/
 COPY data/ ./data/
 

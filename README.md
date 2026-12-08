@@ -26,9 +26,9 @@ Monitors a list of Instagram accounts for new **Reels**, downloads the video wit
 
 ---
 
-## Initial Monitored Accounts
+## Example Accounts Template
 
-Pre-configured in [`accounts.txt`](accounts.txt):
+[`accounts.txt.example`](accounts.txt.example) comes pre-filled with sample handles (copy it to `accounts.txt` on a fresh clone; your local `accounts.txt` and `data/state.json` are gitignored so runtime updates never dirty Git):
 
 - `@gormtheold25`
 - `@alimcforever`
@@ -67,10 +67,11 @@ pip install -r requirements.txt
 1. Create a bot with [@BotFather](https://t.me/BotFather) and copy the bot token.
 2. Add the bot to your target Telegram group (make it admin if the group restricts bot posting).
 3. Find the group `chat_id` (usually a negative number like `-1001234567890`). You can send a message in the group and inspect `https://api.telegram.org/bot<YOUR_TOKEN>/getUpdates`, or use a bot like `@RawDataBot`.
-4. Copy `.env.example` to `.env` and fill in your credentials:
+4. Copy `.env.example` to `.env` and `accounts.txt.example` to `accounts.txt`, then fill in your credentials:
 
 ```bash
 cp .env.example .env
+cp accounts.txt.example accounts.txt
 ```
 
 ```env
