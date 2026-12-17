@@ -15,7 +15,12 @@ from pathlib import Path
 from .accounts import add_account, load_accounts, normalize_handle, remove_account
 from .config import Settings
 from .downloader import ReelDownloadError, download_reel
-from .instagram import AccountAccessError, InstagramFetcher, InstagramFetchError
+from .instagram import (
+    AccountAccessError,
+    InstagramFetcher,
+    InstagramFetchError,
+    LoginWallError,
+)
 from .models import ReelInfo
 from .state import StateStore
 from .telegram_client import TelegramAPIError, TelegramClient
@@ -131,6 +136,7 @@ def _check_accounts(
     dry_run: bool,
 ) -> CheckSummary:
     summary = CheckSummary()
+    consecutive_login_walls = 0
 
     for idx, username in enumerate(accounts):
         if idx > 0 and settings.request_delay_seconds > 0:
@@ -141,11 +147,26 @@ def _check_accounts(
 
         try:
             reels = ig.fetch_reels(username)
+            consecutive_login_walls = 0
+        except LoginWallError as exc:
+            logger.warning("Skipping @%s: %s", username, exc)
+            summary.errors[username] = str(exc)
+            consecutive_login_walls += 1
+            if consecutive_login_walls >= 2 and idx + 1 < len(accounts):
+                logger.error(
+                    "Instagram enforced a login wall on %d consecutive accounts; "
+                    "stopping cycle early to avoid IP rate-limit escalation.",
+                    consecutive_login_walls,
+                )
+                break
+            continue
         except AccountAccessError as exc:
+            consecutive_login_walls = 0
             logger.warning("Skipping @%s: %s", username, exc)
             summary.errors[username] = str(exc)
             continue
         except InstagramFetchError as exc:
+            consecutive_login_walls = 0
             logger.error("Error fetching @%s: %s", username, exc)
             summary.errors[username] = str(exc)
             continue

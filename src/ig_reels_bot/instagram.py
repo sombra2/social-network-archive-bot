@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import http.cookiejar
 import json
 import logging
@@ -20,7 +21,20 @@ _JSON_SCRIPT_RE = re.compile(
     r'<script[^>]*type=["\']application/json["\'][^>]*>(.*?)</script>',
     re.DOTALL | re.IGNORECASE,
 )
+_SCRIPT_SRC_RE = re.compile(r'<script[^>]*src=["\']([^"\']+)["\']', re.IGNORECASE)
 _TITLE_RE = re.compile(r"<title>(.*?)</title>", re.DOTALL | re.IGNORECASE)
+_PROFILE_ID_RE = re.compile(
+    r'"profile_id":"(\d+)"|"props":\{"id":"(\d+)"'
+)
+_DTSG_RE = re.compile(r'"DTSGInitialData",\[\],\{"token":"([^"]+)"')
+_LSD_RE = re.compile(r'"LSD",\[\],\{"token":"([^"]+)"')
+_JAZOEST_RE = re.compile(r"jazoest=(\d+)")
+_DOC_ID_RE = re.compile(
+    r'__d\("PolarisProfileReelsTabContentQuery_instagramRelayOperation"'
+    r'[^;]*a\.exports="(\d+)"'
+)
+
+_DEFAULT_REELS_DOC_ID = "29460803340213850"
 _IG_APP_ID = "936619743392459"
 _DEFAULT_HEADERS = {
     "User-Agent": (
@@ -42,6 +56,10 @@ class AccountAccessError(InstagramFetchError):
     """Raised when an account is unavailable, private, age-gated, or login-walled."""
 
 
+class LoginWallError(AccountAccessError):
+    """Raised when Instagram enforces a login redirect (/accounts/login/)."""
+
+
 def _find_key_recursive(obj: Any, target_key: str) -> Any:
     """Depth-first search for `target_key` inside nested dicts/lists."""
     if isinstance(obj, dict):
@@ -59,6 +77,58 @@ def _find_key_recursive(obj: Any, target_key: str) -> Any:
     return None
 
 
+def _extract_media_node(edge: Any) -> dict[str, Any] | None:
+    """Normalize Relay edge nodes across logged-out and logged-in schemas."""
+    if not isinstance(edge, dict):
+        return None
+    node = edge.get("node")
+    if not isinstance(node, dict):
+        return None
+    media = node.get("media")
+    return media if isinstance(media, dict) else node
+
+
+def _append_reel_if_new(
+    reels: list[ReelInfo],
+    seen_codes: set[str],
+    username: str,
+    media: dict[str, Any],
+) -> None:
+    code = str(media.get("code") or media.get("shortcode") or "").strip()
+    pk = str(media.get("pk") or media.get("id") or "").strip()
+    if not code or code in seen_codes:
+        return
+    seen_codes.add(code)
+    pinned_ids = media.get("clips_tab_pinned_user_ids") or []
+    reels.append(
+        ReelInfo(
+            username=username,
+            shortcode=code,
+            pk=pk,
+            is_pinned=bool(pinned_ids),
+        )
+    )
+
+
+def _is_video_or_reel(media: dict[str, Any]) -> bool:
+    product_type = str(media.get("product_type") or "").lower()
+    typename = str(media.get("__typename") or "")
+    media_type = media.get("media_type")
+    return (
+        product_type == "clips"
+        or "Video" in typename
+        or media_type == 2
+        or bool(media.get("is_video"))
+    )
+
+
+def _extract_profile_id(html: str) -> str | None:
+    match = _PROFILE_ID_RE.search(html)
+    if not match:
+        return None
+    return match.group(1) or match.group(2)
+
+
 def parse_reels_from_html(username: str, html: str) -> tuple[list[ReelInfo], bool]:
     """Extract Reels from Instagram profile/reels HTML.
 
@@ -70,12 +140,16 @@ def parse_reels_from_html(username: str, html: str) -> tuple[list[ReelInfo], boo
     saw_user_payload = False
     saw_null_user = False
 
+    interesting_keys = (
+        "polaris_clips_connection",
+        "polaris_ordered_timeline_connection",
+        "xdt_api__v1__clips__user__connection_v2",
+        "xdt_api__v1__feed__user_timeline_graphql_connection",
+        "xig_user_by_username",
+    )
+
     for raw_json in _JSON_SCRIPT_RE.findall(html):
-        if (
-            "polaris_clips_connection" not in raw_json
-            and "polaris_ordered_timeline_connection" not in raw_json
-            and "xig_user_by_username" not in raw_json
-        ):
+        if not any(k in raw_json for k in interesting_keys):
             continue
         try:
             payload = json.loads(raw_json)
@@ -88,62 +162,46 @@ def parse_reels_from_html(username: str, html: str) -> tuple[list[ReelInfo], boo
         elif isinstance(user_obj, dict) and user_obj:
             saw_user_payload = True
 
-        clips_conn = _find_key_recursive(payload, "polaris_clips_connection")
-        if isinstance(clips_conn, dict):
-            saw_user_payload = True
-            for edge in clips_conn.get("edges", []):
-                node = edge.get("node") if isinstance(edge, dict) else None
-                if not isinstance(node, dict):
-                    continue
-                code = str(node.get("code") or "").strip()
-                pk = str(node.get("pk") or "").strip()
-                if not code or code in seen_codes:
-                    continue
-                seen_codes.add(code)
-                pinned_ids = node.get("clips_tab_pinned_user_ids") or []
-                reels.append(
-                    ReelInfo(
-                        username=username,
-                        shortcode=code,
-                        pk=pk,
-                        is_pinned=bool(pinned_ids),
-                    )
-                )
+        for clips_key in (
+            "polaris_clips_connection",
+            "xdt_api__v1__clips__user__connection_v2",
+        ):
+            clips_conn = _find_key_recursive(payload, clips_key)
+            if isinstance(clips_conn, dict):
+                saw_user_payload = True
+                for edge in clips_conn.get("edges", []):
+                    media = _extract_media_node(edge)
+                    if media is not None:
+                        _append_reel_if_new(reels, seen_codes, username, media)
 
         if not reels:
-            timeline_conn = _find_key_recursive(payload, "polaris_ordered_timeline_connection")
-            if isinstance(timeline_conn, dict):
-                saw_user_payload = True
-                for edge in timeline_conn.get("edges", []):
-                    node = edge.get("node") if isinstance(edge, dict) else None
-                    if not isinstance(node, dict):
-                        continue
-                    product_type = str(node.get("product_type") or "").lower()
-                    typename = str(node.get("__typename") or "")
-                    if product_type != "clips" and "Video" not in typename:
-                        continue
-                    code = str(node.get("code") or "").strip()
-                    pk = str(node.get("pk") or "").strip()
-                    if not code or code in seen_codes:
-                        continue
-                    seen_codes.add(code)
-                    reels.append(
-                        ReelInfo(
-                            username=username,
-                            shortcode=code,
-                            pk=pk,
-                            is_pinned=bool(node.get("clips_tab_pinned_user_ids")),
-                        )
-                    )
+            for timeline_key in (
+                "polaris_ordered_timeline_connection",
+                "xdt_api__v1__feed__user_timeline_graphql_connection",
+            ):
+                timeline_conn = _find_key_recursive(payload, timeline_key)
+                if isinstance(timeline_conn, dict):
+                    saw_user_payload = True
+                    for edge in timeline_conn.get("edges", []):
+                        media = _extract_media_node(edge)
+                        if media is not None and _is_video_or_reel(media):
+                            _append_reel_if_new(reels, seen_codes, username, media)
 
     if saw_user_payload:
         return reels, True
 
     title_match = _TITLE_RE.search(html)
     title = title_match.group(1).strip() if title_match else ""
-    if saw_null_user or title == "Instagram":
+    if saw_null_user or title == "Instagram" or "Log in" in title:
         return [], False
     return reels, bool(reels)
+
+
+def _is_login_redirect(resp: requests.Response) -> bool:
+    if resp.status_code not in (301, 302, 303, 307, 308):
+        return False
+    location = (resp.headers.get("location") or "").lower()
+    return "/accounts/login" in location or "is_from_rle" in location
 
 
 class InstagramFetcher:
@@ -159,6 +217,8 @@ class InstagramFetcher:
         self.session = session or requests.Session()
         self.session.headers.update(_DEFAULT_HEADERS)
         self.has_auth_cookie = False
+        self._reels_doc_id = _DEFAULT_REELS_DOC_ID
+        self._doc_id_refreshed = False
 
         if cookies_file and cookies_file.exists():
             jar = http.cookiejar.MozillaCookieJar(str(cookies_file))
@@ -171,11 +231,22 @@ class InstagramFetcher:
                 self.has_auth_cookie,
             )
 
-    def _get_with_retry(self, url: str, headers: dict[str, str] | None = None) -> requests.Response:
+    def _get_with_retry(
+        self,
+        url: str,
+        headers: dict[str, str] | None = None,
+        *,
+        allow_redirects: bool = False,
+    ) -> requests.Response:
         last_exc: Exception | None = None
         for attempt in range(3):
             try:
-                resp = self.session.get(url, headers=headers, timeout=self.timeout_seconds)
+                resp = self.session.get(
+                    url,
+                    headers=headers,
+                    timeout=self.timeout_seconds,
+                    allow_redirects=allow_redirects,
+                )
                 if resp.status_code in (429, 500, 502, 503, 504):
                     delay = 2.0 * (2**attempt)
                     logger.warning(
@@ -191,80 +262,147 @@ class InstagramFetcher:
                 time.sleep(delay)
         raise InstagramFetchError(f"Failed to fetch {url}: {last_exc}")
 
-    def _fetch_authenticated_clips(self, username: str) -> list[ReelInfo]:
-        """Fallback using authenticated web API endpoints when `sessionid` cookie is set."""
+    def _ensure_csrf_cookie(self) -> str:
         csrf = self.session.cookies.get("csrftoken", "")
-        api_headers = {
+        if csrf:
+            return csrf
+        with contextlib.suppress(InstagramFetchError):
+            self._get_with_retry("https://www.instagram.com/", allow_redirects=True)
+        return self.session.cookies.get("csrftoken", "")
+
+    def _discover_reels_doc_id(self, html: str) -> str | None:
+        """Scan page JS bundles for the active PolarisProfileReelsTabContentQuery doc_id."""
+        for src in _SCRIPT_SRC_RE.findall(html):
+            if "static.cdninstagram.com" not in src or not (
+                src.endswith(".js") or ".js?" in src
+            ):
+                continue
+            try:
+                resp = self.session.get(src, timeout=10.0)
+                if resp.status_code != 200:
+                    continue
+            except requests.RequestException:
+                continue
+            match = _DOC_ID_RE.search(resp.text)
+            if match:
+                return match.group(1)
+        return None
+
+    def _query_graphql_reels(
+        self,
+        username: str,
+        profile_id: str,
+        html: str,
+        doc_id: str,
+    ) -> list[ReelInfo] | None:
+        csrf = self._ensure_csrf_cookie()
+        fb_dtsg = (_DTSG_RE.findall(html) or [""])[0]
+        lsd = (_LSD_RE.findall(html) or [""])[0]
+        jazoest = (_JAZOEST_RE.findall(html) or [""])[0]
+
+        variables = {
+            "data": {
+                "include_feed_video": True,
+                "page_size": 12,
+                "target_user_id": profile_id,
+            },
+            "user_id": profile_id,
+            "__relay_internal__pv__PolarisProductTagIndicatorEnabledrelayprovider": False,
+            "__relay_internal__pv__PolarisShortDramaEnabledrelayprovider": False,
+        }
+        headers = {
             "X-IG-App-ID": _IG_APP_ID,
             "X-CSRFToken": csrf,
-            "X-Requested-With": "XMLHttpRequest",
+            "X-FB-LSD": lsd,
+            "X-FB-Friendly-Name": "PolarisProfileReelsTabContentQuery",
+            "X-ASBD-ID": "129477",
             "Referer": f"https://www.instagram.com/{username}/reels/",
+            "Origin": "https://www.instagram.com",
             "Accept": "*/*",
             "Sec-Fetch-Site": "same-origin",
             "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-Dest": "empty",
         }
-        profile_resp = self._get_with_retry(
-            f"https://www.instagram.com/api/v1/users/web_profile_info/?username={username}",
-            headers=api_headers,
-        )
-        if profile_resp.status_code != 200:
-            raise AccountAccessError(
-                f"Authenticated profile lookup failed for @{username} "
-                f"(HTTP {profile_resp.status_code})."
-            )
-
-        user_data = (profile_resp.json().get("data") or {}).get("user")
-        if not isinstance(user_data, dict) or not user_data.get("id"):
-            raise AccountAccessError(f"@{username} could not be resolved via Instagram API.")
-
-        user_id = str(user_data["id"])
-        clips_resp = self.session.post(
-            "https://www.instagram.com/api/v1/clips/user/",
-            headers=api_headers,
-            data={
-                "target_user_id": user_id,
-                "page_size": "12",
-                "include_feed_video": "true",
-            },
+        data = {
+            "av": self.session.cookies.get("ds_user_id", "0"),
+            "__user": "0",
+            "__a": "1",
+            "__req": "1",
+            "__comet_req": "7",
+            "fb_dtsg": fb_dtsg,
+            "jazoest": jazoest,
+            "lsd": lsd,
+            "fb_api_caller_class": "RelayModern",
+            "fb_api_req_friendly_name": "PolarisProfileReelsTabContentQuery",
+            "variables": json.dumps(variables),
+            "server_timestamps": "true",
+            "doc_id": doc_id,
+        }
+        resp = self.session.post(
+            "https://www.instagram.com/graphql/query",
+            headers=headers,
+            data=data,
             timeout=self.timeout_seconds,
+            allow_redirects=False,
         )
-        if clips_resp.status_code == 200:
-            reels: list[ReelInfo] = []
-            for item in clips_resp.json().get("items", []):
-                media = item.get("media") if isinstance(item, dict) else None
-                if not isinstance(media, dict):
-                    continue
-                code = str(media.get("code") or "").strip()
-                pk = str(media.get("pk") or "").strip()
-                if code:
-                    reels.append(
-                        ReelInfo(
-                            username=username,
-                            shortcode=code,
-                            pk=pk,
-                            is_pinned=bool(media.get("clips_tab_pinned_user_ids")),
-                        )
-                    )
-            if reels:
-                return reels
+        if _is_login_redirect(resp) or resp.status_code in (401, 403):
+            raise LoginWallError(
+                f"Instagram session cookie expired or rejected for @{username}; "
+                "re-export cookies.txt."
+            )
+        if resp.status_code != 200:
+            return None
 
-        # Fallback to timeline edges returned inside web_profile_info
-        edges = (user_data.get("edge_owner_to_timeline_media") or {}).get("edges") or []
-        reels = []
+        try:
+            payload = resp.json()
+        except ValueError:
+            return None
+
+        if payload.get("errors") and not (payload.get("data") or {}).get("fetch__XDTUserDict"):
+            return None
+
+        user_dict = (payload.get("data") or {}).get("fetch__XDTUserDict")
+        if user_dict is None:
+            return None
+
+        edges = ((user_dict.get("clips_connection") or {}).get("edges")) or []
+        reels: list[ReelInfo] = []
+        seen_codes: set[str] = set()
         for edge in edges:
-            node = edge.get("node") if isinstance(edge, dict) else None
-            if not isinstance(node, dict) or not node.get("is_video"):
-                continue
-            code = str(node.get("shortcode") or "").strip()
-            pk = str(node.get("id") or "").strip()
-            if code:
-                reels.append(ReelInfo(username=username, shortcode=code, pk=pk))
+            media = _extract_media_node(edge)
+            if media is not None:
+                _append_reel_if_new(reels, seen_codes, username, media)
         return reels
+
+    def _fetch_graphql_reels(self, username: str, html: str) -> list[ReelInfo] | None:
+        profile_id = _extract_profile_id(html)
+        if not profile_id:
+            return None
+
+        reels = self._query_graphql_reels(username, profile_id, html, self._reels_doc_id)
+        if reels is not None:
+            return reels
+
+        if not self._doc_id_refreshed:
+            self._doc_id_refreshed = True
+            discovered = self._discover_reels_doc_id(html)
+            if discovered and discovered != self._reels_doc_id:
+                logger.info("Updated PolarisProfileReelsTabContentQuery doc_id=%s", discovered)
+                self._reels_doc_id = discovered
+                return self._query_graphql_reels(username, profile_id, html, discovered)
+        return None
 
     def fetch_reels(self, username: str) -> list[ReelInfo]:
         """Return recent Reels for `username` (newest-first)."""
         reels_url = f"https://www.instagram.com/{username}/reels/"
-        resp = self._get_with_retry(reels_url)
+        resp = self._get_with_retry(reels_url, allow_redirects=False)
+
+        if _is_login_redirect(resp):
+            raise LoginWallError(
+                f"@{username} redirected to Instagram login wall (/accounts/login/). "
+                "Provide or refresh IG_COOKIES_FILE (cookies.txt) from a logged-in session."
+            )
+
         if resp.status_code == 404:
             raise AccountAccessError(f"Instagram account @{username} returned 404 Not Found.")
         if resp.status_code != 200:
@@ -276,19 +414,28 @@ class InstagramFetcher:
         if reels:
             return sorted(reels, key=lambda r: r.pk_int, reverse=True)
 
+        gql_reels = self._fetch_graphql_reels(username, resp.text)
+        if gql_reels is not None:
+            return sorted(gql_reels, key=lambda r: r.pk_int, reverse=True)
+
         # Fallback to profile main page (covers accounts whose Reels appear in timeline)
-        if not user_found or not reels:
-            profile_resp = self._get_with_retry(f"https://www.instagram.com/{username}/")
+        if not user_found:
+            profile_resp = self._get_with_retry(
+                f"https://www.instagram.com/{username}/", allow_redirects=False
+            )
+            if _is_login_redirect(profile_resp):
+                raise LoginWallError(
+                    f"@{username} redirected to Instagram login wall (/accounts/login/). "
+                    "Provide or refresh IG_COOKIES_FILE (cookies.txt) from a logged-in session."
+                )
             if profile_resp.status_code == 200:
                 profile_reels, profile_found = parse_reels_from_html(username, profile_resp.text)
                 user_found = user_found or profile_found
                 if profile_reels:
                     return sorted(profile_reels, key=lambda r: r.pk_int, reverse=True)
-
-        if self.has_auth_cookie:
-            auth_reels = self._fetch_authenticated_clips(username)
-            if auth_reels:
-                return sorted(auth_reels, key=lambda r: r.pk_int, reverse=True)
+                gql_profile_reels = self._fetch_graphql_reels(username, profile_resp.text)
+                if gql_profile_reels is not None:
+                    return sorted(gql_profile_reels, key=lambda r: r.pk_int, reverse=True)
 
         if not user_found:
             raise AccountAccessError(

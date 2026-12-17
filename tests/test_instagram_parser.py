@@ -1,8 +1,11 @@
 """Tests for Instagram HTML embedded JSON parsing."""
 
 import json
+from unittest.mock import MagicMock
 
-from ig_reels_bot.instagram import parse_reels_from_html
+import pytest
+
+from ig_reels_bot.instagram import InstagramFetcher, LoginWallError, parse_reels_from_html
 
 
 def _wrap_script(payload: dict) -> str:
@@ -68,3 +71,93 @@ def test_parse_null_user_returns_access_blocked() -> None:
     reels, user_found = parse_reels_from_html("lemme_draw_you", html)
     assert reels == []
     assert user_found is False
+
+
+def test_parse_logged_in_xdt_clips_connection() -> None:
+    html = _wrap_script(
+        {
+            "data": {
+                "xdt_api__v1__clips__user__connection_v2": {
+                    "edges": [
+                        {
+                            "node": {
+                                "media": {
+                                    "code": "AUTH_REEL_1",
+                                    "pk": "9001",
+                                    "clips_tab_pinned_user_ids": [],
+                                }
+                            }
+                        }
+                    ]
+                }
+            }
+        }
+    )
+
+    reels, user_found = parse_reels_from_html("perfectunion", html)
+    assert user_found is True
+    assert [(r.shortcode, r.pk) for r in reels] == [("AUTH_REEL_1", "9001")]
+
+
+def test_fetch_reels_detects_login_redirect_without_second_request() -> None:
+    redirect_resp = MagicMock()
+    redirect_resp.status_code = 302
+    redirect_resp.headers = {
+        "location": "https://www.instagram.com/accounts/login/?next=%2Fperfectunion%2Freels%2F"
+    }
+
+    session = MagicMock()
+    session.get.return_value = redirect_resp
+
+    fetcher = InstagramFetcher(session=session)
+    with pytest.raises(LoginWallError):
+        fetcher.fetch_reels("perfectunion")
+
+    session.get.assert_called_once()
+
+
+def test_fetch_reels_uses_graphql_when_authenticated_html_has_profile_id() -> None:
+    html_resp = MagicMock()
+    html_resp.status_code = 200
+    html_resp.text = (
+        '<html><head><title>More Perfect Union (@perfectunion)</title></head>'
+        '<body><script>{"profile_id":"42058280528"}</script>'
+        '<script>["DTSGInitialData",[],{"token":"dtsg_tok"}]</script>'
+        '<script>["LSD",[],{"token":"lsd_tok"}]</script></body></html>'
+    )
+
+    gql_resp = MagicMock()
+    gql_resp.status_code = 200
+    gql_resp.json.return_value = {
+        "data": {
+            "fetch__XDTUserDict": {
+                "clips_connection": {
+                    "edges": [
+                        {
+                            "node": {
+                                "media": {
+                                    "code": "DhB0GmzC8og",
+                                    "pk": "4053750292004194848",
+                                    "clips_tab_pinned_user_ids": [],
+                                }
+                            }
+                        }
+                    ]
+                }
+            }
+        }
+    }
+
+    session = MagicMock()
+    session.cookies.get.side_effect = lambda name, default="": {
+        "csrftoken": "csrf_tok",
+        "ds_user_id": "123",
+    }.get(name, default)
+    session.get.return_value = html_resp
+    session.post.return_value = gql_resp
+
+    fetcher = InstagramFetcher(session=session)
+    reels = fetcher.fetch_reels("perfectunion")
+
+    assert [(r.shortcode, r.pk) for r in reels] == [("DhB0GmzC8og", "4053750292004194848")]
+    session.post.assert_called_once()

@@ -17,6 +17,8 @@ Monitors a list of Instagram accounts for new **Reels**, downloads the video wit
 
 - **First-run friendly**: When an account has never been seen before, downloads and posts only its **latest** Reel.
 - **Pinned-reel safe**: Orders Reels chronologically by Instagram's numeric media ID (`pk`), so old pinned Reels do not shadow newly published Reels.
+- **Dual-mode Instagram fetching**: Extracts Reels from SSR Relay payloads when available anonymously, and seamlessly queries Instagram's authenticated GraphQL endpoint (`PolarisProfileReelsTabContentQuery` with automatic `doc_id` discovery) when `cookies.txt` is provided.
+- **Login-wall & rate-limit protection**: Detects `/accounts/login/` redirects immediately and trips an early circuit breaker after 2 consecutive login walls to prevent IP rate-limit escalation.
 - **Easy account management**:
   - Edit `accounts.txt` directly,
   - Use the CLI (`python bot.py add @handle`, `remove`, `list`), or
@@ -119,13 +121,15 @@ Use the included cron-safe wrapper [`scripts/run_check.sh`](scripts/run_check.sh
 crontab -e
 ```
 
-Add a line to check every 30 minutes (replace `/path/to/ig-reels-telegram-bot` with your repo path):
+Add a line to run hourly during daytime hours (recommended to avoid Instagram rate limits; replace `/path/to/ig-reels-telegram-bot` with your repo path):
 
 ```cron
-*/30 * * * * /path/to/ig-reels-telegram-bot/scripts/run_check.sh
+0 8-21 * * * /path/to/ig-reels-telegram-bot/scripts/run_check.sh
 ```
 
 > Pass `--no-commands` if you do not want `check` to drain queued Telegram commands (`scripts/run_check.sh --no-commands`).
+>
+> **macOS note:** If the repository lives inside a TCC-protected folder such as `~/Library/CloudStorage/OneDrive-Personal/...`, grant **Full Disk Access** to `/usr/sbin/cron` in **System Settings → Privacy & Security → Full Disk Access** so `cron` is permitted to execute scripts there.
 
 ### Option B: macOS `launchd` (Survives Mac Sleep/Wake)
 
@@ -160,14 +164,15 @@ Send commands inside your configured Telegram group (or restrict to specific use
 
 ---
 
-## Note on Restricted / Age-Gated Accounts (`cookies.txt`)
+## Note on Login Walls & Restricted Accounts (`cookies.txt`)
 
-Instagram allows anonymous access to most public accounts, **but** age-gated, sensitive, or login-walled accounts (and requests from datacenter IPs like GitHub Actions) may return empty data when unauthenticated.
+Instagram allows anonymous access to some public profiles temporarily, **but** age-gated/sensitive accounts, datacenter IPs, and IPs polling frequently are routinely redirected to `/accounts/login/` (`is_from_rle`).
 
-If any account logs a warning such as *"login-walled, age-gated, private, or does not exist"*:
+If accounts log warnings such as *"redirected to Instagram login wall"* or *"login-walled, age-gated, private, or does not exist"*:
 
-1. Export Netscape-format cookies from a logged-in Instagram session in your browser (for example using a browser extension like *Get cookies.txt LOCALLY* — ideally from a dedicated/secondary account).
-2. Save the file as `cookies.txt` in the project root (it is gitignored by default) or set `IG_COOKIES_FILE=/path/to/cookies.txt` in `.env`.
+1. Log in to Instagram in your browser (ideally using a dedicated/secondary account) and export Netscape-format cookies (for example with *Get cookies.txt LOCALLY*).
+2. Save the file as `cookies.txt` in the project root (gitignored by default) or set `IG_COOKIES_FILE=/path/to/cookies.txt` in `.env`.
+3. With `cookies.txt` present, the bot automatically resolves each profile's `profile_id` and fetches Reels via Instagram's GraphQL endpoint (auto-discovering the active `doc_id` from page bundles if Meta rotates it).
 
 ---
 

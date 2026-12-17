@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 from ig_reels_bot.accounts import load_accounts
 from ig_reels_bot.config import Settings
 from ig_reels_bot.downloader import DownloadedVideo
+from ig_reels_bot.instagram import LoginWallError
 from ig_reels_bot.models import ReelInfo
 from ig_reels_bot.runner import _handle_command_message, _nonblocking_lock, run_check_cycle
 from ig_reels_bot.state import StateStore
@@ -179,3 +180,26 @@ def test_run_check_cycle_drains_queued_commands_in_cron_mode(tmp_path: Path) -> 
     assert state.telegram_update_offset == 43
     assert summary.checked == 1
     fetcher.fetch_reels.assert_called_once_with("freshhandle")
+
+
+def test_run_check_cycle_stops_early_on_consecutive_login_walls(tmp_path: Path) -> None:
+    accounts_file = tmp_path / "accounts.txt"
+    accounts_file.write_text("@acct1\n@acct2\n@acct3\n@acct4\n", encoding="utf-8")
+    settings = Settings(
+        base_dir=tmp_path,
+        telegram_bot_token="123:abc",
+        telegram_chat_id="-100999",
+        accounts_file=accounts_file,
+        state_file=tmp_path / "state.json",
+        downloads_dir=tmp_path / "downloads",
+        request_delay_seconds=0.0,
+    )
+    state = StateStore(settings.state_file)
+    fetcher = MagicMock()
+    fetcher.fetch_reels.side_effect = LoginWallError("redirected to /accounts/login/")
+
+    summary = run_check_cycle(settings, state, dry_run=True, fetcher=fetcher)
+
+    assert summary.checked == 2
+    assert len(summary.errors) == 2
+    assert fetcher.fetch_reels.call_count == 2
