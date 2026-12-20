@@ -23,7 +23,7 @@ Monitors a list of Instagram accounts for new **Reels**, downloads the video wit
   - Edit `accounts.txt` directly,
   - Use the CLI (`python bot.py add @handle`, `remove`, `list`), or
   - Manage accounts right inside your Telegram group when running in daemon mode (`/add`, `/remove`, `/list`, `/check`).
-- **Telegram-ready video**: Automatically probes with `ffprobe`, transcodes VP9/AV1 to H.264/AAC (`+faststart`) for smooth playback on iOS/Android/Desktop, respects Telegram's 50 MB Bot API upload limit, and deletes temporary files after upload.
+- **Telegram-ready video**: Probes streams with `ffprobe`, downloads and transcodes inside a local temp directory (avoiding cloud-sync `ETIMEDOUT` muxing stalls on OneDrive/FileProvider), converts VP9/AV1 to H.264/AAC (`+faststart`) for smooth playback on iOS/Android/Desktop, automatically selects smaller streams via `filesize_approx`/bitrate or runs two-pass `ffmpeg` compression to stay under Telegram's `MAX_VIDEO_MB` (`49 MB`) limit, and deletes temporary files after upload.
 - **GitHub-ready**: Includes CI (`ruff` + `pytest`), an optional scheduled GitHub Actions workflow, Dependabot config, issue/PR templates, and a `Dockerfile`.
 
 ---
@@ -129,7 +129,7 @@ Add a line to run hourly during daytime hours (recommended to avoid Instagram ra
 
 > Pass `--no-commands` if you do not want `check` to drain queued Telegram commands (`scripts/run_check.sh --no-commands`).
 >
-> **macOS note:** If the repository lives inside a TCC-protected folder such as `~/Library/CloudStorage/OneDrive-Personal/...`, grant **Full Disk Access** to `/usr/sbin/cron` in **System Settings → Privacy & Security → Full Disk Access** so `cron` is permitted to execute scripts there.
+> **macOS note:** If the repository lives inside a TCC-protected cloud folder such as `~/Library/CloudStorage/OneDrive-Personal/...`, grant **Full Disk Access** to `/usr/sbin/cron` in **System Settings → Privacy & Security → Full Disk Access** so `cron` is permitted to execute scripts there. Downloads and `ffmpeg` transcoding automatically run in the local system temp directory (`/tmp`) so cloud file providers do not lock or time out MP4 `faststart` writes.
 
 ### Option B: macOS `launchd` (Survives Mac Sleep/Wake)
 
