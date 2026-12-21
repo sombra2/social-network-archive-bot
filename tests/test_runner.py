@@ -1,14 +1,20 @@
 """Tests for caption formatting, check cycle orchestration, and Telegram commands."""
 
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from ig_reels_bot.accounts import load_accounts
 from ig_reels_bot.config import Settings
-from ig_reels_bot.downloader import DownloadedVideo
+from ig_reels_bot.downloader import DownloadedVideo, ReelDownloadError
 from ig_reels_bot.instagram import LoginWallError
 from ig_reels_bot.models import ReelInfo
-from ig_reels_bot.runner import _handle_command_message, _nonblocking_lock, run_check_cycle
+from ig_reels_bot.runner import (
+    _handle_command_message,
+    _next_scheduled_run,
+    _nonblocking_lock,
+    run_check_cycle,
+)
 from ig_reels_bot.state import StateStore
 
 
@@ -71,13 +77,14 @@ def test_run_check_cycle_posts_and_cleans_up(tmp_path: Path) -> None:
     assert summary2.unchanged == 1
 
 
-def test_telegram_commands_add_remove_list(tmp_path: Path) -> None:
+def test_telegram_commands_add_remove_list_owner_only(tmp_path: Path) -> None:
     accounts_file = tmp_path / "accounts.txt"
     accounts_file.write_text("@perfectunion\n", encoding="utf-8")
     settings = Settings(
         base_dir=tmp_path,
         telegram_bot_token="123:abc",
         telegram_chat_id="-100999",
+        telegram_admin_ids={1},
         accounts_file=accounts_file,
         state_file=tmp_path / "state.json",
         downloads_dir=tmp_path / "downloads",
@@ -85,10 +92,10 @@ def test_telegram_commands_add_remove_list(tmp_path: Path) -> None:
     state = StateStore(settings.state_file)
     tg = MagicMock()
 
-    # Unauthorized chat is ignored
+    # Non-owner inside the same group is ignored
     assert (
         _handle_command_message(
-            {"chat": {"id": -100111}, "from": {"id": 1}, "text": "/add @hacker"},
+            {"chat": {"id": -100999}, "from": {"id": 999}, "text": "/add @hacker"},
             settings,
             state,
             tg,
@@ -97,10 +104,42 @@ def test_telegram_commands_add_remove_list(tmp_path: Path) -> None:
     )
     assert load_accounts(accounts_file) == ["perfectunion"]
 
-    # Authorized /add triggers immediate check
+    # Bot sender is ignored even if id matches
     assert (
         _handle_command_message(
-            {"chat": {"id": -100999}, "from": {"id": 1}, "text": "/add @newcreator"},
+            {"chat": {"id": 1}, "from": {"id": 1, "is_bot": True}, "text": "/add @hacker"},
+            settings,
+            state,
+            tg,
+        )
+        is False
+    )
+
+    # Empty telegram_admin_ids rejects everyone (fail-closed)
+    no_admin_settings = Settings(
+        base_dir=tmp_path,
+        telegram_bot_token="123:abc",
+        telegram_chat_id="-100999",
+        telegram_admin_ids=set(),
+        accounts_file=accounts_file,
+        state_file=tmp_path / "state.json",
+        downloads_dir=tmp_path / "downloads",
+    )
+    assert (
+        _handle_command_message(
+            {"chat": {"id": -100999}, "from": {"id": 1}, "text": "/add @hacker"},
+            no_admin_settings,
+            state,
+            tg,
+        )
+        is False
+    )
+    assert load_accounts(accounts_file) == ["perfectunion"]
+
+    # Authorized owner /add via DM triggers immediate check
+    assert (
+        _handle_command_message(
+            {"chat": {"id": 1}, "from": {"id": 1}, "text": "/add @newcreator"},
             settings,
             state,
             tg,
@@ -112,7 +151,7 @@ def test_telegram_commands_add_remove_list(tmp_path: Path) -> None:
     # /remove works
     assert (
         _handle_command_message(
-            {"chat": {"id": -100999}, "from": {"id": 1}, "text": "/remove newcreator"},
+            {"chat": {"id": 1}, "from": {"id": 1}, "text": "/remove newcreator"},
             settings,
             state,
             tg,
@@ -152,6 +191,7 @@ def test_run_check_cycle_drains_queued_commands_in_cron_mode(tmp_path: Path) -> 
         base_dir=tmp_path,
         telegram_bot_token="123:abc",
         telegram_chat_id="-100999",
+        telegram_admin_ids={1},
         accounts_file=accounts_file,
         state_file=tmp_path / "state.json",
         downloads_dir=tmp_path / "downloads",
@@ -189,6 +229,7 @@ def test_run_check_cycle_stops_early_on_consecutive_login_walls(tmp_path: Path) 
         base_dir=tmp_path,
         telegram_bot_token="123:abc",
         telegram_chat_id="-100999",
+        telegram_admin_ids={1},
         accounts_file=accounts_file,
         state_file=tmp_path / "state.json",
         downloads_dir=tmp_path / "downloads",
@@ -203,3 +244,113 @@ def test_run_check_cycle_stops_early_on_consecutive_login_walls(tmp_path: Path) 
     assert summary.checked == 2
     assert len(summary.errors) == 2
     assert fetcher.fetch_reels.call_count == 2
+
+
+def test_pasted_link_posts_to_channel_and_prevents_sweep_duplicate(tmp_path: Path) -> None:
+    accounts_file = tmp_path / "accounts.txt"
+    accounts_file.write_text("", encoding="utf-8")
+    downloads_dir = tmp_path / "downloads"
+    downloads_dir.mkdir()
+    video_file = downloads_dir / "link_DhB0GmzC8og.mp4"
+    video_file.write_bytes(b"fake-mp4")
+
+    settings = Settings(
+        base_dir=tmp_path,
+        telegram_bot_token="123:abc",
+        telegram_chat_id="-100999",
+        telegram_admin_ids={1},
+        accounts_file=accounts_file,
+        state_file=tmp_path / "state.json",
+        downloads_dir=downloads_dir,
+        request_delay_seconds=0.0,
+        keep_downloads=False,
+    )
+    state = StateStore(settings.state_file)
+    tg = MagicMock()
+
+    pasted_reel = ReelInfo(
+        username="perfectunion", shortcode="DhB0GmzC8og", pk="4053750292004194848"
+    )
+    with patch(
+        "ig_reels_bot.runner.download_reel_from_url",
+        return_value=(pasted_reel, DownloadedVideo(path=video_file, width=1080, height=1920)),
+    ):
+        _handle_command_message(
+            {
+                "chat": {"id": 1},
+                "from": {"id": 1},
+                "text": "https://www.instagram.com/reel/DhB0GmzC8og/?igsh=xyz",
+            },
+            settings,
+            state,
+            tg,
+        )
+
+    tg.send_video.assert_called_once_with(
+        video_path=video_file,
+        caption="👤 @perfectunion\n🔗 https://www.instagram.com/reel/DhB0GmzC8og/",
+        chat_id="-100999",
+        width=1080,
+        height=1920,
+        duration=None,
+    )
+    assert not video_file.exists()
+
+    # Now subscribe to @perfectunion and run a sweep returning that same reel
+    _handle_command_message(
+        {"chat": {"id": 1}, "from": {"id": 1}, "text": "/add @perfectunion"},
+        settings,
+        state,
+        tg,
+    )
+    fetcher = MagicMock()
+    fetcher.fetch_reels.return_value = [pasted_reel]
+    summary = run_check_cycle(settings, state, fetcher=fetcher, telegram=tg)
+    assert summary.posted == []
+    assert summary.unchanged == 1
+
+
+def test_pasted_link_error_notifies_owner_in_telegram(tmp_path: Path) -> None:
+    settings = Settings(
+        base_dir=tmp_path,
+        telegram_bot_token="123:abc",
+        telegram_chat_id="-100999",
+        telegram_admin_ids={1},
+        accounts_file=tmp_path / "accounts.txt",
+        state_file=tmp_path / "state.json",
+        downloads_dir=tmp_path / "downloads",
+    )
+    state = StateStore(settings.state_file)
+    tg = MagicMock()
+
+    with patch(
+        "ig_reels_bot.runner.download_reel_from_url",
+        side_effect=ReelDownloadError("Instagram link is an image post, not a video/Reel."),
+    ):
+        _handle_command_message(
+            {
+                "chat": {"id": 1},
+                "from": {"id": 1},
+                "text": "https://www.instagram.com/p/ImagePost123/",
+            },
+            settings,
+            state,
+            tg,
+        )
+
+    tg.send_video.assert_not_called()
+    sent_texts = [call.args[0] for call in tg.send_message.call_args_list]
+    assert any("Failed to process" in txt and "image post" in txt for txt in sent_texts)
+
+
+def test_next_scheduled_run_fixed_hours() -> None:
+    hours = [8, 16, 20]
+    assert _next_scheduled_run(hours, datetime(2026, 12, 21, 7, 30)) == datetime(
+        2026, 12, 21, 8, 0
+    )
+    assert _next_scheduled_run(hours, datetime(2026, 12, 21, 8, 0)) == datetime(
+        2026, 12, 21, 16, 0
+    )
+    assert _next_scheduled_run(hours, datetime(2026, 12, 21, 20, 5)) == datetime(
+        2026, 12, 22, 8, 0
+    )

@@ -26,6 +26,21 @@ def _parse_admin_ids(value: str | None) -> set[int]:
     return ids
 
 
+def _parse_schedule_hours(value: str | None) -> list[int]:
+    if not value or not value.strip():
+        return []
+    hours: set[int] = set()
+    for part in value.split(","):
+        cleaned = part.strip()
+        if not cleaned:
+            continue
+        hour = int(cleaned)
+        if not 0 <= hour <= 23:
+            raise ValueError(f"CHECK_SCHEDULE_HOURS entry {hour!r} must be between 0 and 23.")
+        hours.add(hour)
+    return sorted(hours)
+
+
 @dataclass(slots=True)
 class Settings:
     """Runtime configuration for the bot."""
@@ -39,6 +54,7 @@ class Settings:
     downloads_dir: Path = field(default_factory=lambda: Path("data/downloads"))
     cookies_file: Path | None = None
     check_interval_minutes: int = 30
+    check_schedule_hours: list[int] = field(default_factory=list)
     request_delay_seconds: float = 3.0
     max_reels_per_check: int = 3
     transcode_to_h264: bool = True
@@ -78,6 +94,7 @@ class Settings:
             downloads_dir=resolve_path(os.getenv("DOWNLOADS_DIR"), "data/downloads"),
             cookies_file=cookies_path,
             check_interval_minutes=max(1, int(os.getenv("CHECK_INTERVAL_MINUTES", "30"))),
+            check_schedule_hours=_parse_schedule_hours(os.getenv("CHECK_SCHEDULE_HOURS")),
             request_delay_seconds=max(0.0, float(os.getenv("REQUEST_DELAY_SECONDS", "3.0"))),
             max_reels_per_check=max(1, int(os.getenv("MAX_REELS_PER_CHECK", "3"))),
             transcode_to_h264=_parse_bool(os.getenv("TRANSCODE_TO_H264"), True),
@@ -95,4 +112,13 @@ class Settings:
         if not self.telegram_chat_id:
             raise ValueError(
                 "TELEGRAM_CHAT_ID is missing. Set it in .env or environment variables."
+            )
+
+    def validate_admin_ids(self) -> None:
+        """Ensure at least one owner Telegram user ID is configured for bot interaction."""
+        if not self.telegram_admin_ids:
+            raise ValueError(
+                "TELEGRAM_ADMIN_IDS is required so the bot only listens to you. "
+                "Set TELEGRAM_ADMIN_IDS=<your-telegram-user-id> in .env "
+                "(tip: message the bot in Telegram and run `python bot.py whoami`)."
             )

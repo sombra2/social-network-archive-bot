@@ -33,6 +33,18 @@ _DOC_ID_RE = re.compile(
     r'__d\("PolarisProfileReelsTabContentQuery_instagramRelayOperation"'
     r'[^;]*a\.exports="(\d+)"'
 )
+_MEDIA_URL_RE = re.compile(
+    r"https?://(?:www\.|m\.)?instagram\.com/"
+    r"(?:([A-Za-z0-9._]+)/)?"
+    r"(reel|reels|p|tv)/([A-Za-z0-9_-]+)/?"
+    r"(?:\?[^\s<>()]+)?",
+    re.IGNORECASE,
+)
+_PROFILE_URL_RE = re.compile(
+    r"https?://(?:www\.|m\.)?instagram\.com/([A-Za-z0-9._]+)/?(?:reels/?)?(?:\?[^\s<>()]+)?(?:\s|$)",
+    re.IGNORECASE,
+)
+_NON_PROFILE_SEGMENTS = {"reel", "reels", "p", "tv", "stories", "explore", "accounts", "direct"}
 
 _DEFAULT_REELS_DOC_ID = "29460803340213850"
 _IG_APP_ID = "936619743392459"
@@ -54,6 +66,38 @@ class InstagramFetchError(RuntimeError):
 
 class AccountAccessError(InstagramFetchError):
     """Raised when an account is unavailable, private, age-gated, or login-walled."""
+
+
+def extract_instagram_media_urls(text: str) -> list[tuple[str, str, str | None]]:
+    """Extract normalized Instagram Reel/post URLs from arbitrary message text.
+
+    Returns a deduplicated list of `(normalized_url, shortcode, url_username)` tuples.
+    """
+    results: list[tuple[str, str, str | None]] = []
+    seen_codes: set[str] = set()
+    for match in _MEDIA_URL_RE.finditer(text):
+        maybe_user, kind, shortcode = match.group(1), match.group(2).lower(), match.group(3)
+        if shortcode in seen_codes:
+            continue
+        seen_codes.add(shortcode)
+        canonical_kind = "reel" if kind == "reels" else kind
+        normalized_url = f"https://www.instagram.com/{canonical_kind}/{shortcode}/"
+        url_user = (
+            maybe_user
+            if maybe_user and maybe_user.lower() not in _NON_PROFILE_SEGMENTS
+            else None
+        )
+        results.append((normalized_url, shortcode, url_user))
+    return results
+
+
+def has_instagram_profile_url(text: str) -> bool:
+    """Return True if `text` contains an Instagram profile URL (not a Reel/post link)."""
+    for match in _PROFILE_URL_RE.finditer(text):
+        segment = match.group(1).lower()
+        if segment not in _NON_PROFILE_SEGMENTS:
+            return True
+    return False
 
 
 class LoginWallError(AccountAccessError):

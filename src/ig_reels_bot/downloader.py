@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -14,7 +15,8 @@ from typing import Any
 
 import yt_dlp
 
-from .models import ReelInfo
+from .accounts import normalize_handle
+from .models import ReelInfo, shortcode_to_pk
 
 logger = logging.getLogger(__name__)
 
@@ -414,14 +416,81 @@ def _resolve_downloaded_path(ydl: yt_dlp.YoutubeDL, info: dict[str, Any]) -> Pat
     raise ReelDownloadError(f"Downloaded file not found: {video_path}")
 
 
-def download_reel(
-    reel: ReelInfo,
+_TITLE_AUTHOR_RE = re.compile(r"^(?:Video|Post|Reel)\s+by\s+([A-Za-z0-9._]{1,30})\b", re.IGNORECASE)
+
+
+def _pick_video_entry(info: dict[str, Any], source_url: str) -> dict[str, Any]:
+    """Unwrap playlist/carousel metadata and ensure a video stream exists."""
+    target = info
+    if info.get("_type") == "playlist" and isinstance(info.get("entries"), list):
+        entries = [e for e in info["entries"] if isinstance(e, dict)]
+        video_entry = next(
+            (
+                e
+                for e in entries
+                if e.get("vcodec") not in (None, "none")
+                or str(e.get("ext") or "").lower() == "mp4"
+                or any(
+                    isinstance(f, dict) and f.get("vcodec") not in (None, "none")
+                    for f in (e.get("formats") or [])
+                )
+            ),
+            None,
+        )
+        if video_entry is None:
+            raise ReelDownloadError(f"No video found in Instagram post {source_url}.")
+        target = video_entry
+
+    formats = target.get("formats") or []
+    has_video_format = any(
+        isinstance(f, dict) and f.get("vcodec") not in (None, "none") for f in formats
+    )
+    ext = str(target.get("ext") or "").lower()
+    if ext in {"jpg", "jpeg", "png", "webp"} and not has_video_format:
+        raise ReelDownloadError(f"Instagram link {source_url} is an image post, not a video/Reel.")
+    return target
+
+
+def _resolve_username_from_info(
+    info: dict[str, Any],
+    fallback_username: str | None = None,
+) -> str:
+    """Resolve the Instagram @handle from yt-dlp metadata."""
+    candidates: list[str] = []
+    for key in ("channel", "uploader_url"):
+        val = info.get(key)
+        if isinstance(val, str) and val.strip():
+            candidates.append(val.strip())
+    if fallback_username:
+        candidates.append(fallback_username)
+    title = info.get("title")
+    if isinstance(title, str):
+        match = _TITLE_AUTHOR_RE.match(title.strip())
+        if match:
+            candidates.append(match.group(1))
+    uploader = info.get("uploader")
+    if isinstance(uploader, str) and uploader.strip():
+        candidates.append(uploader.strip())
+
+    for raw in candidates:
+        try:
+            return normalize_handle(raw)
+        except ValueError:
+            continue
+    return "instagram"
+
+
+def _download_and_prepare(
+    source_url: str,
+    file_stem: str,
+    shortcode: str,
     downloads_dir: Path,
+    *,
     cookies_file: Path | None = None,
     transcode_to_h264: bool = True,
     max_video_mb: float = 49.0,
-) -> DownloadedVideo:
-    """Download `reel` to `downloads_dir` and return a Telegram-ready `DownloadedVideo`."""
+) -> tuple[dict[str, Any], DownloadedVideo]:
+    """Download `source_url`, fit Telegram size/codec constraints, and move to `downloads_dir`."""
     downloads_dir.mkdir(parents=True, exist_ok=True)
     max_bytes = int(max_video_mb * 1024 * 1024)
 
@@ -429,7 +498,7 @@ def download_reel(
     # (e.g. OneDrive FileProvider) do not stall MP4 faststart/muxing with ETIMEDOUT.
     with tempfile.TemporaryDirectory(prefix="ig_reels_") as tmp_dir:
         work_dir = Path(tmp_dir)
-        out_template = str(work_dir / f"{reel.username}_{reel.shortcode}.%(ext)s")
+        out_template = str(work_dir / f"{file_stem}.%(ext)s")
 
         ydl_opts: dict[str, object] = {
             "format": _DEFAULT_FORMAT,
@@ -445,9 +514,10 @@ def download_reel(
 
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(reel.url, download=False)
-                if not isinstance(info, dict):
-                    raise ReelDownloadError(f"yt-dlp returned empty metadata for {reel.url}")
+                raw_info = ydl.extract_info(source_url, download=False)
+                if not isinstance(raw_info, dict):
+                    raise ReelDownloadError(f"yt-dlp returned empty metadata for {source_url}")
+                info = _pick_video_entry(raw_info, source_url)
 
                 est_bytes = _requested_size_estimate(info)
                 smaller_spec: str | None = None
@@ -457,7 +527,7 @@ def download_reel(
                         logger.info(
                             "Default format for %s estimated at %.1f MB (> %.1f MB); "
                             "selecting smaller stream %s",
-                            reel.shortcode,
+                            shortcode,
                             est_bytes / (1024 * 1024),
                             max_video_mb,
                             smaller_spec,
@@ -465,8 +535,12 @@ def download_reel(
                         capped_opts = dict(ydl_opts)
                         capped_opts["format"] = smaller_spec
                         with yt_dlp.YoutubeDL(capped_opts) as capped_ydl:
-                            info = capped_ydl.extract_info(reel.url, download=True)
-                            video_path = _resolve_downloaded_path(capped_ydl, info)
+                            dl_raw = capped_ydl.extract_info(
+                                info.get("webpage_url") or source_url, download=True
+                            )
+                            dl_info = _pick_video_entry(dl_raw, source_url)
+                            video_path = _resolve_downloaded_path(capped_ydl, dl_info)
+                            info = dl_info
                     else:
                         ydl.process_ie_result(info, download=True)
                         video_path = _resolve_downloaded_path(ydl, info)
@@ -476,7 +550,7 @@ def download_reel(
         except ReelDownloadError:
             raise
         except Exception as exc:
-            raise ReelDownloadError(f"yt-dlp failed for {reel.url}: {exc}") from exc
+            raise ReelDownloadError(f"yt-dlp failed for {source_url}: {exc}") from exc
 
         if video_path.stat().st_size > max_bytes and not smaller_spec:
             alt_spec = _select_smaller_format(info, max_bytes)
@@ -486,11 +560,14 @@ def download_reel(
                 capped_opts["format"] = alt_spec
                 try:
                     with yt_dlp.YoutubeDL(capped_opts) as capped_ydl:
-                        info = capped_ydl.extract_info(reel.url, download=True)
+                        dl_raw = capped_ydl.extract_info(
+                            info.get("webpage_url") or source_url, download=True
+                        )
+                        info = _pick_video_entry(dl_raw, source_url)
                         video_path = _resolve_downloaded_path(capped_ydl, info)
                 except Exception as exc:
                     raise ReelDownloadError(
-                        f"Reel {reel.url} exceeded {max_video_mb} MB and fallback download "
+                        f"Reel {source_url} exceeded {max_video_mb} MB and fallback download "
                         f"failed: {exc}"
                     ) from exc
 
@@ -516,7 +593,7 @@ def download_reel(
 
         if video_path.stat().st_size > max_bytes:
             raise ReelDownloadError(
-                f"Reel {reel.url} exceeds Telegram's {max_video_mb:.0f} MB upload limit."
+                f"Reel {source_url} exceeds Telegram's {max_video_mb:.0f} MB upload limit."
             )
 
         if width is None and isinstance(info, dict) and info.get("width"):
@@ -530,4 +607,54 @@ def download_reel(
         final_path.unlink(missing_ok=True)
         shutil.move(str(video_path), str(final_path))
 
-    return DownloadedVideo(path=final_path, width=width, height=height, duration=duration)
+    return info, DownloadedVideo(path=final_path, width=width, height=height, duration=duration)
+
+
+def download_reel(
+    reel: ReelInfo,
+    downloads_dir: Path,
+    cookies_file: Path | None = None,
+    transcode_to_h264: bool = True,
+    max_video_mb: float = 49.0,
+) -> DownloadedVideo:
+    """Download `reel` to `downloads_dir` and return a Telegram-ready `DownloadedVideo`."""
+    _, video = _download_and_prepare(
+        reel.url,
+        f"{reel.username}_{reel.shortcode}",
+        reel.shortcode,
+        downloads_dir,
+        cookies_file=cookies_file,
+        transcode_to_h264=transcode_to_h264,
+        max_video_mb=max_video_mb,
+    )
+    return video
+
+
+def download_reel_from_url(
+    url: str,
+    shortcode: str,
+    downloads_dir: Path,
+    *,
+    url_username: str | None = None,
+    cookies_file: Path | None = None,
+    transcode_to_h264: bool = True,
+    max_video_mb: float = 49.0,
+) -> tuple[ReelInfo, DownloadedVideo]:
+    """Download an arbitrary Instagram Reel/post URL and resolve its `ReelInfo`."""
+    info, video = _download_and_prepare(
+        url,
+        f"link_{shortcode}",
+        shortcode,
+        downloads_dir,
+        cookies_file=cookies_file,
+        transcode_to_h264=transcode_to_h264,
+        max_video_mb=max_video_mb,
+    )
+    username = _resolve_username_from_info(info, fallback_username=url_username)
+    pk_val = shortcode_to_pk(shortcode)
+    reel = ReelInfo(
+        username=username,
+        shortcode=shortcode,
+        pk=str(pk_val) if pk_val > 0 else "",
+    )
+    return reel, video

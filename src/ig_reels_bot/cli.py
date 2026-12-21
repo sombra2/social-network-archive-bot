@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .accounts import add_account, load_accounts, remove_account
 from .config import Settings
-from .runner import run_check_cycle, run_daemon
+from .runner import run_check_cycle, run_daemon, run_listener
 from .state import StateStore
 from .telegram_client import TelegramClient
 
@@ -59,11 +59,25 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Skip processing queued Telegram /add, /remove, /list commands before checking.",
     )
 
-    run_p = sub.add_parser("run", help="Run continuously on CHECK_INTERVAL_MINUTES.")
+    run_p = sub.add_parser(
+        "run",
+        help="Run continuously on CHECK_SCHEDULE_HOURS or CHECK_INTERVAL_MINUTES.",
+    )
     run_p.add_argument(
         "--no-commands",
         action="store_true",
-        help="Disable polling Telegram for /add, /remove, /list, /check commands.",
+        help="Disable polling Telegram for /add, /remove, /list, /check commands and links.",
+    )
+
+    sub.add_parser(
+        "listen",
+        help="Listen continuously for owner Telegram commands and pasted Reel links (for launchd).",
+    )
+    sub.add_parser(
+        "whoami",
+        help=(
+            "Peek at recent Telegram messages to show your numeric user ID for TELEGRAM_ADMIN_IDS."
+        ),
     )
 
     add_p = sub.add_parser("add", help="Add one or more Instagram handles to accounts.txt.")
@@ -131,9 +145,34 @@ def main(argv: list[str] | None = None) -> int:
             f"Telegram bot OK: @{me.get('username')} (id={me.get('id')}) "
             f"-> target chat_id={settings.telegram_chat_id}"
         )
+        admins = sorted(settings.telegram_admin_ids)
+        print(f"Owner user ID(s): {admins if admins else 'NOT SET (required for listen mode)'}")
         accounts = load_accounts(settings.accounts_file)
         print(f"Monitored accounts: {len(accounts)} ({', '.join('@' + a for a in accounts)})")
         print(f"Cookies file: {settings.cookies_file or 'none (anonymous public access)'}")
+        return 0
+
+    if args.command == "whoami":
+        settings.validate_telegram()
+        tg = TelegramClient(settings.telegram_bot_token, settings.telegram_chat_id)
+        updates = tg.get_updates(offset=state.telegram_update_offset, timeout=0)
+        if not updates:
+            print(
+                "No pending messages found. Send /start to your bot on Telegram first, "
+                "then re-run `python bot.py whoami`."
+            )
+            return 0
+        print("Recent Telegram senders (copy your user_id into TELEGRAM_ADMIN_IDS in .env):")
+        for update in updates:
+            msg = update.get("message") or {}
+            sender = msg.get("from") or {}
+            chat = msg.get("chat") or {}
+            if not sender:
+                continue
+            print(
+                f"  user_id={sender.get('id')} username=@{sender.get('username')} "
+                f"chat_id={chat.get('id')} text={msg.get('text')!r}"
+            )
         return 0
 
     if args.command == "check":
@@ -153,6 +192,10 @@ def main(argv: list[str] | None = None) -> int:
         for user, err in summary.errors.items():
             print(f"  [!] @{user}: {err}", file=sys.stderr)
         return 0 if summary.checked > len(summary.errors) or summary.checked == 0 else 1
+
+    if args.command == "listen":
+        run_listener(settings, state)
+        return 0
 
     if args.command == "run":
         run_daemon(settings, state, listen_commands=not args.no_commands)

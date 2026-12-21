@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  macOS launchd template for the always-on Telegram owner listener (`bot.py listen`).
+  Keeps the bot listening 24/7 for /add, /remove, /list, /check, and pasted Reel links
+  while your existing cron job handles scheduled sweeps.
+  1. Set TELEGRAM_ADMIN_IDS=<your-telegram-user-id> in .env.
+  2. Replace /PATH/TO/ig-reels-telegram-bot with your actual repo path.
+  3. Copy to ~/Library/LaunchAgents/com.igreels.bot.listener.plist
+  4. Load with: launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.igreels.bot.listener.plist
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.igreels.bot.listener</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>/PATH/TO/ig-reels-telegram-bot/scripts/run_listener.sh</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>/PATH/TO/ig-reels-telegram-bot</string>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <true/>
+
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+
+    <key>StandardOutPath</key>
+    <string>/PATH/TO/ig-reels-telegram-bot/logs/listener.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>/PATH/TO/ig-reels-telegram-bot/logs/listener.log</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    </dict>
+</dict>
+</plist>

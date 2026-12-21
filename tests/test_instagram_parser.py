@@ -5,7 +5,13 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from ig_reels_bot.instagram import InstagramFetcher, LoginWallError, parse_reels_from_html
+from ig_reels_bot.instagram import (
+    InstagramFetcher,
+    LoginWallError,
+    extract_instagram_media_urls,
+    has_instagram_profile_url,
+    parse_reels_from_html,
+)
 
 
 def _wrap_script(payload: dict) -> str:
@@ -161,3 +167,23 @@ def test_fetch_reels_uses_graphql_when_authenticated_html_has_profile_id() -> No
 
     assert [(r.shortcode, r.pk) for r in reels] == [("DhB0GmzC8og", "4053750292004194848")]
     session.post.assert_called_once()
+
+
+def test_extract_instagram_media_urls() -> None:
+    msg = (
+        "Check this https://www.instagram.com/reel/DhJB4UrBhPd/?igsh=abc "
+        "and https://instagram.com/perfectunion/reels/DhB0GmzC8og/ "
+        "plus https://m.instagram.com/p/Dg-z1PBBdG-/ "
+        "and duplicate https://www.instagram.com/reel/DhJB4UrBhPd/"
+    )
+    assert extract_instagram_media_urls(msg) == [
+        ("https://www.instagram.com/reel/DhJB4UrBhPd/", "DhJB4UrBhPd", None),
+        ("https://www.instagram.com/reel/DhB0GmzC8og/", "DhB0GmzC8og", "perfectunion"),
+        ("https://www.instagram.com/p/Dg-z1PBBdG-/", "Dg-z1PBBdG-", None),
+    ]
+
+
+def test_has_instagram_profile_url() -> None:
+    assert has_instagram_profile_url("https://www.instagram.com/perfectunion/") is True
+    assert has_instagram_profile_url("https://www.instagram.com/perfectunion/reels/") is True
+    assert has_instagram_profile_url("https://www.instagram.com/reel/DhJB4UrBhPd/") is False

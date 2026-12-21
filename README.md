@@ -19,10 +19,11 @@ Monitors a list of Instagram accounts for new **Reels**, downloads the video wit
 - **Pinned-reel safe**: Orders Reels chronologically by Instagram's numeric media ID (`pk`), so old pinned Reels do not shadow newly published Reels.
 - **Dual-mode Instagram fetching**: Extracts Reels from SSR Relay payloads when available anonymously, and seamlessly queries Instagram's authenticated GraphQL endpoint (`PolarisProfileReelsTabContentQuery` with automatic `doc_id` discovery) when `cookies.txt` is provided.
 - **Login-wall & rate-limit protection**: Detects `/accounts/login/` redirects immediately and trips an early circuit breaker after 2 consecutive login walls to prevent IP rate-limit escalation.
-- **Easy account management**:
+- **Easy account management & direct link posting**:
   - Edit `accounts.txt` directly,
   - Use the CLI (`python bot.py add @handle`, `remove`, `list`), or
-  - Manage accounts right inside your Telegram group when running in daemon mode (`/add`, `/remove`, `/list`, `/check`).
+  - Message your bot directly on Telegram (`/add`, `/remove`, `/list`, `/check`) **or paste any Instagram Reel/Post URL** to download and post it immediately to the channel (with Telegram error reporting and duplicate prevention if you later subscribe to that account).
+- **Owner-only access**: Interactive Telegram commands and pasted links strictly enforce `TELEGRAM_ADMIN_IDS` so the bot listens only to you.
 - **Telegram-ready video**: Probes streams with `ffprobe`, downloads and transcodes inside a local temp directory (avoiding cloud-sync `ETIMEDOUT` muxing stalls on OneDrive/FileProvider), converts VP9/AV1 to H.264/AAC (`+faststart`) for smooth playback on iOS/Android/Desktop, automatically selects smaller streams via `filesize_approx`/bitrate or runs two-pass `ffmpeg` compression to stay under Telegram's `MAX_VIDEO_MB` (`49 MB`) limit, and deletes temporary files after upload.
 - **GitHub-ready**: Includes CI (`ruff` + `pytest`), an optional scheduled GitHub Actions workflow, Dependabot config, issue/PR templates, and a `Dockerfile`.
 
@@ -79,7 +80,10 @@ cp accounts.txt.example accounts.txt
 ```env
 TELEGRAM_BOT_TOKEN=123456789:ABC...
 TELEGRAM_CHAT_ID=-1001234567890
+TELEGRAM_ADMIN_IDS=123456789
 ```
+
+> **Tip:** To find your numeric `TELEGRAM_ADMIN_IDS`, send `/start` to your bot on Telegram and run `python bot.py whoami`.
 
 Verify your setup:
 
@@ -101,10 +105,11 @@ Run a real one-shot check (great for `cron` or `launchd`):
 python bot.py check
 ```
 
-Or run continuously as a bot (checks every `CHECK_INTERVAL_MINUTES` and listens for `/add`, `/remove`, `/list`, `/check` commands in real time):
+Or run the always-on Telegram owner listener (`listen`) alongside `cron`, or the all-in-one daemon (`run` using `CHECK_SCHEDULE_HOURS` or `CHECK_INTERVAL_MINUTES`):
 
 ```bash
-python bot.py run
+python bot.py listen   # 24/7 owner-only Telegram listener (for launchd)
+python bot.py run      # Combined scheduled sweeps + Telegram listener
 ```
 
 ---
@@ -139,9 +144,27 @@ Add a line to run hourly during daytime hours (recommended to avoid Instagram ra
    launchctl load ~/Library/LaunchAgents/com.igreels.bot.plist
    ```
 
+### Option C: Always-On Telegram Listener + Scheduled `cron` Sweeps
+
+Run scheduled sweeps via `cron` (`0 8,16,20 * * *`) while keeping the bot always listening to your Telegram messages:
+
+1. Set `TELEGRAM_ADMIN_IDS=<your_user_id>` in `.env`.
+2. **If the repo is in a `CloudStorage`/OneDrive folder** (where macOS blocks `launchd` from accessing files without granting Full Disk Access to `/bin/bash`), use the cron watchdog [`scripts/ensure_listener.sh`](scripts/ensure_listener.sh) alongside your sweep schedule:
+   ```cron
+   0 8,16,20 * * * /path/to/ig-reels-telegram-bot/scripts/run_check.sh
+   * * * * * /path/to/ig-reels-telegram-bot/scripts/ensure_listener.sh
+   ```
+   `ensure_listener.sh` checks `data/listener.pid` in milliseconds and starts/restarts `bot.py listen` in the background if it is not running (inheriting `cron`'s Full Disk Access).
+3. **If the repo is in a normal local directory** (e.g. `~/Developer/...`), you can alternatively use macOS `launchd` with [`deploy/com.igreels.bot.listener.plist.example`](deploy/com.igreels.bot.listener.plist.example):
+   ```bash
+   launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.igreels.bot.listener.plist
+   ```
+
+`StateStore` uses `fcntl` file locking so the listener and `cron` sweeps safely share `data/state.json` without overwriting each other or re-posting a Reel you already sent via a pasted link.
+
 ---
 
-## Managing Accounts
+## Managing Accounts & Pasting Links
 
 ### Via CLI
 
@@ -152,15 +175,16 @@ python bot.py remove @oldaccount
 python bot.py list
 ```
 
-### Via Telegram (in both `run` mode and `cron` mode)
+### Via Telegram (Owner-Only via `TELEGRAM_ADMIN_IDS`)
 
-Send commands inside your configured Telegram group (or restrict to specific user IDs via `TELEGRAM_ADMIN_IDS` in `.env`):
+Message your bot privately (or in the configured group — only `TELEGRAM_ADMIN_IDS` are accepted):
 
-- `/add @handle1 @handle2` — add account(s) (processed immediately in `run` mode, or at the start of the next `cron` run)
-- `/remove @handle` — stop monitoring an account
-- `/list` — list all monitored accounts and their last posted Reel
-- `/check` — trigger an immediate check cycle (`run` mode)
+- `/add @handle1 @handle2` — follow account(s) (processed immediately in `listen`/`run` mode, or at the start of the next `cron` run)
+- `/remove @handle` — stop following an account
+- `/list` — list all followed accounts and their last posted Reel
+- `/check` — trigger an immediate sweep across all followed accounts
 - `/help` — show command help
+- **Paste any Instagram Reel/Post URL** (e.g. `https://www.instagram.com/reel/.../` or `https://www.instagram.com/p/.../`) — immediately downloads, converts if needed, posts to `TELEGRAM_CHAT_ID` with `👤 @handle` + link, replies with any error if something fails, and records the Reel ID in `data/state.json` so subscribing to that account afterward will not re-post the same Reel.
 
 ---
 

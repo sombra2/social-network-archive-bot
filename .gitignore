@@ -18,6 +18,7 @@ cookies.txt
 accounts.txt
 data/state.json
 data/*.lock
+data/*.pid
 data/downloads/
 logs/
 *.log
