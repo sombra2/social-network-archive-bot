@@ -23,6 +23,9 @@ def test_caption_format() -> None:
     assert reel.format_caption() == (
         "👤 @perfectunion\n🔗 https://www.instagram.com/reel/DgjBgrYPtNV/"
     )
+    assert reel.format_caption("Great breakdown") == (
+        "Great breakdown\n👤 @perfectunion\n🔗 https://www.instagram.com/reel/DgjBgrYPtNV/"
+    )
 
 
 def test_run_check_cycle_posts_and_cleans_up(tmp_path: Path) -> None:
@@ -271,6 +274,21 @@ def test_pasted_link_posts_to_channel_and_prevents_sweep_duplicate(tmp_path: Pat
     pasted_reel = ReelInfo(
         username="perfectunion", shortcode="DhB0GmzC8og", pk="4053750292004194848"
     )
+    # Step 1: pasting a link prompts for a caption instead of posting immediately
+    _handle_command_message(
+        {
+            "chat": {"id": 1},
+            "from": {"id": 1},
+            "text": "https://www.instagram.com/reel/DhB0GmzC8og/?igsh=xyz",
+        },
+        settings,
+        state,
+        tg,
+    )
+    assert state.get_pending_link(1, 1) is not None
+    tg.send_video.assert_not_called()
+
+    # Step 2: replying with a custom caption downloads, formats, and posts
     with patch(
         "ig_reels_bot.runner.download_reel_from_url",
         return_value=(pasted_reel, DownloadedVideo(path=video_file, width=1080, height=1920)),
@@ -279,16 +297,21 @@ def test_pasted_link_posts_to_channel_and_prevents_sweep_duplicate(tmp_path: Pat
             {
                 "chat": {"id": 1},
                 "from": {"id": 1},
-                "text": "https://www.instagram.com/reel/DhB0GmzC8og/?igsh=xyz",
+                "text": "My custom caption",
             },
             settings,
             state,
             tg,
         )
 
+    assert state.get_pending_link(1, 1) is None
     tg.send_video.assert_called_once_with(
         video_path=video_file,
-        caption="👤 @perfectunion\n🔗 https://www.instagram.com/reel/DhB0GmzC8og/",
+        caption=(
+            "My custom caption\n"
+            "👤 @perfectunion\n"
+            "🔗 https://www.instagram.com/reel/DhB0GmzC8og/"
+        ),
         chat_id="-100999",
         width=1080,
         height=1920,
@@ -323,6 +346,16 @@ def test_pasted_link_error_notifies_owner_in_telegram(tmp_path: Path) -> None:
     state = StateStore(settings.state_file)
     tg = MagicMock()
 
+    _handle_command_message(
+        {
+            "chat": {"id": 1},
+            "from": {"id": 1},
+            "text": "https://www.instagram.com/p/ImagePost123/",
+        },
+        settings,
+        state,
+        tg,
+    )
     with patch(
         "ig_reels_bot.runner.download_reel_from_url",
         side_effect=ReelDownloadError("Instagram link is an image post, not a video/Reel."),
@@ -331,7 +364,7 @@ def test_pasted_link_error_notifies_owner_in_telegram(tmp_path: Path) -> None:
             {
                 "chat": {"id": 1},
                 "from": {"id": 1},
-                "text": "https://www.instagram.com/p/ImagePost123/",
+                "text": "/skip",
             },
             settings,
             state,
@@ -339,6 +372,7 @@ def test_pasted_link_error_notifies_owner_in_telegram(tmp_path: Path) -> None:
         )
 
     tg.send_video.assert_not_called()
+    assert state.get_pending_link(1, 1) is None
     sent_texts = [call.args[0] for call in tg.send_message.call_args_list]
     assert any("Failed to process" in txt and "image post" in txt for txt in sent_texts)
 
@@ -365,16 +399,10 @@ def test_pasted_share_link_resolves_downloads_and_posts(tmp_path: Path) -> None:
     pasted_reel = ReelInfo(
         username="perfectunion", shortcode="DhB0GmzC8og", pk="4053750292004194848"
     )
-    with (
-        patch(
-            "ig_reels_bot.runner.resolve_instagram_share_url",
-            return_value=("https://www.instagram.com/reel/DhB0GmzC8og/", "DhB0GmzC8og", None),
-        ) as mock_resolve,
-        patch(
-            "ig_reels_bot.runner.download_reel_from_url",
-            return_value=(pasted_reel, DownloadedVideo(path=video_file, width=1080, height=1920)),
-        ),
-    ):
+    with patch(
+        "ig_reels_bot.runner.resolve_instagram_share_url",
+        return_value=("https://www.instagram.com/reel/DhB0GmzC8og/", "DhB0GmzC8og", None),
+    ) as mock_resolve:
         _handle_command_message(
             {
                 "chat": {"id": 1},
@@ -387,10 +415,72 @@ def test_pasted_share_link_resolves_downloads_and_posts(tmp_path: Path) -> None:
         )
 
     mock_resolve.assert_called_once()
-    tg.send_video.assert_called_once()
+    with patch(
+        "ig_reels_bot.runner.download_reel_from_url",
+        return_value=(pasted_reel, DownloadedVideo(path=video_file, width=1080, height=1920)),
+    ):
+        _handle_command_message(
+            {"chat": {"id": 1}, "from": {"id": 1}, "text": "-"},
+            settings,
+            state,
+            tg,
+        )
+
+    tg.send_video.assert_called_once_with(
+        video_path=video_file,
+        caption="👤 @perfectunion\n🔗 https://www.instagram.com/reel/DhB0GmzC8og/",
+        chat_id="-100999",
+        width=1080,
+        height=1920,
+        duration=None,
+    )
     sent_texts = [call.args[0] for call in tg.send_message.call_args_list]
     assert any("Posted to group" in txt for txt in sent_texts)
     assert not video_file.exists()
+
+
+def test_pending_caption_cancel_and_length_guard(tmp_path: Path) -> None:
+    settings = Settings(
+        base_dir=tmp_path,
+        telegram_bot_token="123:abc",
+        telegram_chat_id="-100999",
+        telegram_admin_ids={1},
+        accounts_file=tmp_path / "accounts.txt",
+        state_file=tmp_path / "state.json",
+        downloads_dir=tmp_path / "downloads",
+    )
+    state = StateStore(settings.state_file)
+    tg = MagicMock()
+
+    _handle_command_message(
+        {
+            "chat": {"id": 1},
+            "from": {"id": 1},
+            "text": "https://www.instagram.com/reel/DhB0GmzC8og/",
+        },
+        settings,
+        state,
+        tg,
+    )
+    assert state.get_pending_link(1, 1) is not None
+
+    # Oversized caption warns without losing pending link
+    _handle_command_message(
+        {"chat": {"id": 1}, "from": {"id": 1}, "text": "x" * 950},
+        settings,
+        state,
+        tg,
+    )
+    assert state.get_pending_link(1, 1) is not None
+
+    # /cancel clears pending link
+    _handle_command_message(
+        {"chat": {"id": 1}, "from": {"id": 1}, "text": "/cancel"},
+        settings,
+        state,
+        tg,
+    )
+    assert state.get_pending_link(1, 1) is None
 
 
 def test_unrecognized_instagram_link_replies_in_group_and_dm(tmp_path: Path) -> None:

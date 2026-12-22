@@ -38,14 +38,25 @@ class StateStore:
 
     def _load(self) -> dict[str, Any]:
         if not self.state_file.exists():
-            return {"accounts": {}, "recent_shortcodes": [], "telegram_update_offset": 0}
+            return {
+                "accounts": {},
+                "pending_links": {},
+                "recent_shortcodes": [],
+                "telegram_update_offset": 0,
+            }
         try:
             raw = json.loads(self.state_file.read_text(encoding="utf-8"))
         except json.JSONDecodeError as exc:
             raise ValueError(f"Corrupt state file {self.state_file}: {exc}") from exc
         if not isinstance(raw, dict):
-            return {"accounts": {}, "recent_shortcodes": [], "telegram_update_offset": 0}
+            return {
+                "accounts": {},
+                "pending_links": {},
+                "recent_shortcodes": [],
+                "telegram_update_offset": 0,
+            }
         raw.setdefault("accounts", {})
+        raw.setdefault("pending_links", {})
         raw.setdefault("recent_shortcodes", [])
         raw.setdefault("telegram_update_offset", 0)
         return raw
@@ -139,6 +150,45 @@ class StateStore:
                 updated = dict(prev)
                 updated["posted_shortcodes"] = history
                 accounts[existing_key] = updated
+
+        self._mutate(_update)
+
+    def get_pending_link(
+        self, chat_id: int | str, user_id: int | str
+    ) -> list[dict[str, str | None]] | None:
+        """Return queued links awaiting a caption for `(chat_id, user_id)` or None."""
+        self.reload()
+        pending = self._data.get("pending_links", {})
+        entry = pending.get(f"{chat_id}:{user_id}")
+        if isinstance(entry, list) and entry:
+            return entry
+        return None
+
+    def set_pending_link(
+        self,
+        chat_id: int | str,
+        user_id: int | str,
+        links: list[tuple[str, str, str | None]],
+    ) -> None:
+        """Persist resolved Instagram links awaiting a user caption."""
+        serialized = [
+            {"url": url, "shortcode": shortcode, "url_username": url_username}
+            for url, shortcode, url_username in links
+        ]
+
+        def _update(data: dict[str, Any]) -> None:
+            pending = data.setdefault("pending_links", {})
+            pending[f"{chat_id}:{user_id}"] = serialized
+
+        self._mutate(_update)
+
+    def clear_pending_link(self, chat_id: int | str, user_id: int | str) -> None:
+        """Remove any pending caption prompt for `(chat_id, user_id)`."""
+
+        def _update(data: dict[str, Any]) -> None:
+            pending = data.get("pending_links")
+            if isinstance(pending, dict):
+                pending.pop(f"{chat_id}:{user_id}", None)
 
         self._mutate(_update)
 

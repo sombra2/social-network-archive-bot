@@ -184,7 +184,15 @@ Message your bot privately (or in the configured group — only `TELEGRAM_ADMIN_
 - `/list` — list all followed accounts and their last posted Reel
 - `/check` — trigger an immediate sweep across all followed accounts
 - `/help` — show command help
-- **Paste any Instagram Reel/Post URL** (e.g. `https://www.instagram.com/reel/.../` or `https://www.instagram.com/p/.../`) — immediately downloads, converts if needed, posts to `TELEGRAM_CHAT_ID` with `👤 @handle` + link, replies with any error if something fails, and records the Reel ID in `data/state.json` so subscribing to that account afterward will not re-post the same Reel.
+- `/skip` — post the currently pending link without a custom caption (or reply `-`)
+- `/cancel` — cancel a pending link prompt
+- **Paste any Instagram Reel/Share/Post URL** (e.g. `https://www.instagram.com/reel/.../`, `/share/...`, or `/p/.../`) — resolves `/share/` redirects, asks you for an optional caption, downloads and converts if needed, posts to `TELEGRAM_CHAT_ID` as:
+  ```text
+  your caption
+  👤 @accounthandle
+  🔗 https://www.instagram.com/reel/<shortcode>/
+  ```
+  (or without the first line if you send `/skip` / `-`), reports status or errors in Telegram, and records the Reel ID in `data/state.json` so subscribing to that account afterward will not re-post the same Reel.
 
 ---
 

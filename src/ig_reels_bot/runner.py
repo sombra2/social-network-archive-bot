@@ -95,56 +95,87 @@ def _cleanup_download(downloads_dir: Path, video_path: Path | None, pattern: str
         leftover.unlink(missing_ok=True)
 
 
-def _handle_pasted_links(
-    message: dict,
+_MAX_CUSTOM_CAPTION_CHARS = 900
+
+
+def _post_resolved_links(
+    resolved_links: list[tuple[str, str, str | None]],
+    custom_caption: str | None,
+    chat_id: int | str | None,
     settings: Settings,
     state: StateStore,
     tg: TelegramClient,
-) -> bool:
-    """Download and post pasted Instagram Reel/post URLs. Returns True if any link matched."""
-    text = (message.get("text") or message.get("caption") or "").strip()
-    if not text:
-        return False
-
-    direct_links = extract_instagram_media_urls(text)
-    share_links = extract_instagram_share_urls(text)
-    chat_id = (message.get("chat") or {}).get("id")
+) -> None:
+    """Download each resolved link and upload it to the target Telegram group."""
     is_dm = str(chat_id) != str(settings.telegram_chat_id)
-
-    if not direct_links and not share_links:
-        if has_instagram_profile_url(text):
-            tg.send_message(
-                "That looks like an Instagram profile URL.\n"
-                "Use /add <handle_or_url> to follow it, or paste a Reel/Share link "
-                "(/reel/..., /share/..., or /p/...) to download and post it to the group.",
-                chat_id=chat_id,
-                disable_web_page_preview=True,
-            )
-            return True
-        if "instagram.com" in text.lower():
-            tg.send_message(
-                "⚠️ Unrecognized Instagram link.\n"
-                "Paste a /reel/..., /share/..., or /p/... link to download and post it, "
-                "or use /add @handle to follow an account.",
-                chat_id=chat_id,
-                disable_web_page_preview=True,
-            )
-            return True
-        if is_dm:
-            tg.send_message(
-                "Paste an Instagram Reel/Share link to download and post it to the group, "
-                "or send /help for commands.",
-                chat_id=chat_id,
-            )
-        return False
-
-    total_links = len(direct_links) + len(share_links)
     if is_dm:
-        noun = "link" if total_links == 1 else f"{total_links} links"
+        noun = "link" if len(resolved_links) == 1 else f"{len(resolved_links)} links"
         tg.send_message(
             f"⏳ Downloading {noun} and posting to group...",
             chat_id=chat_id,
         )
+
+    for url, shortcode, url_username in resolved_links:
+        video_path: Path | None = None
+        try:
+            reel, downloaded = download_reel_from_url(
+                url,
+                shortcode,
+                settings.downloads_dir,
+                url_username=url_username,
+                cookies_file=settings.cookies_file,
+                transcode_to_h264=settings.transcode_to_h264,
+                max_video_mb=settings.max_video_mb,
+            )
+            video_path = downloaded.path
+            caption = reel.format_caption(custom_caption=custom_caption)
+            if len(caption) > 1024:
+                raise ReelDownloadError(
+                    f"Combined Telegram caption exceeds 1024 characters ({len(caption)})."
+                )
+            tg.send_video(
+                video_path=downloaded.path,
+                caption=caption,
+                chat_id=settings.telegram_chat_id,
+                width=downloaded.width,
+                height=downloaded.height,
+                duration=downloaded.duration,
+            )
+            state.mark_posted(reel)
+            logger.info("Posted pasted link to Telegram group: %s", caption)
+            if is_dm:
+                tg.send_message(
+                    f"✅ Posted to group:\n{caption}",
+                    chat_id=chat_id,
+                    disable_web_page_preview=True,
+                )
+        except (ReelDownloadError, TelegramAPIError, Exception) as exc:
+            logger.error("Failed processing pasted link %s: %s", url, exc)
+            with contextlib.suppress(TelegramAPIError, Exception):
+                tg.send_message(
+                    f"❌ Failed to process {url}:\n{exc}",
+                    chat_id=chat_id,
+                    disable_web_page_preview=True,
+                )
+        finally:
+            if not settings.keep_downloads:
+                _cleanup_download(settings.downloads_dir, video_path, f"*_{shortcode}*")
+
+
+def _queue_pasted_links(
+    text: str,
+    chat_id: int | str,
+    user_id: int | str,
+    settings: Settings,
+    state: StateStore,
+    tg: TelegramClient,
+) -> bool:
+    """Resolve pasted Instagram links and prompt the owner for an optional caption."""
+    direct_links = extract_instagram_media_urls(text)
+    share_links = extract_instagram_share_urls(text)
+
+    if not direct_links and not share_links:
+        return False
 
     resolved_links: list[tuple[str, str, str | None]] = list(direct_links)
     seen_codes = {code for _, code, _ in resolved_links}
@@ -168,47 +199,21 @@ def _handle_pasted_links(
                     disable_web_page_preview=True,
                 )
 
-    for url, shortcode, url_username in resolved_links:
-        video_path: Path | None = None
-        try:
-            reel, downloaded = download_reel_from_url(
-                url,
-                shortcode,
-                settings.downloads_dir,
-                url_username=url_username,
-                cookies_file=settings.cookies_file,
-                transcode_to_h264=settings.transcode_to_h264,
-                max_video_mb=settings.max_video_mb,
-            )
-            video_path = downloaded.path
-            tg.send_video(
-                video_path=downloaded.path,
-                caption=reel.format_caption(),
-                chat_id=settings.telegram_chat_id,
-                width=downloaded.width,
-                height=downloaded.height,
-                duration=downloaded.duration,
-            )
-            state.mark_posted(reel)
-            logger.info("Posted pasted link to Telegram group: %s", reel.format_caption())
-            if is_dm:
-                tg.send_message(
-                    f"✅ Posted to group:\n{reel.format_caption()}",
-                    chat_id=chat_id,
-                    disable_web_page_preview=True,
-                )
-        except (ReelDownloadError, TelegramAPIError, Exception) as exc:
-            logger.error("Failed processing pasted link %s: %s", url, exc)
-            with contextlib.suppress(TelegramAPIError, Exception):
-                tg.send_message(
-                    f"❌ Failed to process {url}:\n{exc}",
-                    chat_id=chat_id,
-                    disable_web_page_preview=True,
-                )
-        finally:
-            if not settings.keep_downloads:
-                _cleanup_download(settings.downloads_dir, video_path, f"*_{shortcode}*")
+    if not resolved_links:
+        return True
 
+    state.set_pending_link(chat_id, user_id, resolved_links)
+    preview_urls = "\n".join(f"• {u}" for u, _, _ in resolved_links)
+    tg.send_message(
+        f"✏️ Send a caption to include above the video:\n{preview_urls}\n\n"
+        "Format:\n"
+        "<your caption>\n"
+        "👤 @account\n"
+        "🔗 link\n\n"
+        "Send /skip (or -) to post without extra caption, or /cancel to abort.",
+        chat_id=chat_id,
+        disable_web_page_preview=True,
+    )
     return True
 
 
@@ -229,14 +234,94 @@ def _handle_command_message(
     if not text:
         return False
 
-    if not text.startswith("/"):
-        _handle_pasted_links(message, settings, state, tg)
+    chat_id = (message.get("chat") or {}).get("id")
+    user_id = (message.get("from") or {}).get("id")
+    if chat_id is None or user_id is None:
         return False
 
-    chat_id = (message.get("chat") or {}).get("id")
-    parts = text.split()
-    cmd = parts[0].split("@", 1)[0].lower()
-    args = parts[1:]
+    is_dm = str(chat_id) != str(settings.telegram_chat_id)
+    pending = state.get_pending_link(chat_id, user_id)
+
+    if text.startswith("/"):
+        parts = text.split()
+        cmd = parts[0].split("@", 1)[0].lower()
+        args = parts[1:]
+
+        if cmd == "/skip":
+            if not pending:
+                tg.send_message("No pending link to skip caption for.", chat_id=chat_id)
+                return False
+            links = [
+                (str(item["url"]), str(item["shortcode"]), item.get("url_username"))
+                for item in pending
+            ]
+            state.clear_pending_link(chat_id, user_id)
+            _post_resolved_links(links, None, chat_id, settings, state, tg)
+            return False
+
+        if cmd == "/cancel":
+            if pending:
+                state.clear_pending_link(chat_id, user_id)
+                tg.send_message("Cancelled pending link.", chat_id=chat_id)
+            else:
+                tg.send_message("Nothing pending to cancel.", chat_id=chat_id)
+            return False
+    else:
+        if _queue_pasted_links(text, chat_id, user_id, settings, state, tg):
+            return False
+
+        if pending is not None:
+            if has_instagram_profile_url(text) or "instagram.com" in text.lower():
+                tg.send_message(
+                    "⚠️ Unrecognized Instagram link (previous pending link is still waiting).\n"
+                    "Send a caption, /skip, or /cancel.",
+                    chat_id=chat_id,
+                    disable_web_page_preview=True,
+                )
+                return False
+
+            custom_caption = None if text == "-" else text
+            if custom_caption and len(custom_caption) > _MAX_CUSTOM_CAPTION_CHARS:
+                tg.send_message(
+                    f"⚠️ Caption is too long ({len(custom_caption)}/{_MAX_CUSTOM_CAPTION_CHARS} "
+                    "chars max). Send a shorter caption, /skip, or /cancel.",
+                    chat_id=chat_id,
+                )
+                return False
+
+            links = [
+                (str(item["url"]), str(item["shortcode"]), item.get("url_username"))
+                for item in pending
+            ]
+            state.clear_pending_link(chat_id, user_id)
+            _post_resolved_links(links, custom_caption, chat_id, settings, state, tg)
+            return False
+
+        if has_instagram_profile_url(text):
+            tg.send_message(
+                "That looks like an Instagram profile URL.\n"
+                "Use /add <handle_or_url> to follow it, or paste a Reel/Share link "
+                "(/reel/..., /share/..., or /p/...) to download and post it to the group.",
+                chat_id=chat_id,
+                disable_web_page_preview=True,
+            )
+            return False
+        if "instagram.com" in text.lower():
+            tg.send_message(
+                "⚠️ Unrecognized Instagram link.\n"
+                "Paste a /reel/..., /share/..., or /p/... link to download and post it, "
+                "or use /add @handle to follow an account.",
+                chat_id=chat_id,
+                disable_web_page_preview=True,
+            )
+            return False
+        if is_dm:
+            tg.send_message(
+                "Paste an Instagram Reel/Share link to download and post it to the group, "
+                "or send /help for commands.",
+                chat_id=chat_id,
+            )
+        return False
 
     if cmd in {"/help", "/start"}:
         tg.send_message(
@@ -244,9 +329,11 @@ def _handle_command_message(
             "/add @handle [...] — Follow Instagram account(s)\n"
             "/remove @handle [...] — Unfollow Instagram account(s)\n"
             "/list — List followed accounts\n"
-            "/check — Check all followed accounts now\n\n"
-            "Or paste any Instagram Reel/Post link directly to download and post it "
-            "to the channel.",
+            "/check — Check all followed accounts now\n"
+            "/skip — Post pending link without a custom caption\n"
+            "/cancel — Cancel pending link\n\n"
+            "Or paste any Instagram Reel/Share/Post link and I'll ask for a caption "
+            "before posting it to the group.",
             chat_id=chat_id,
         )
         return False

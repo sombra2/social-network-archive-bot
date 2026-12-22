@@ -49,6 +49,8 @@ class ReelInfo:
             pass
         return shortcode_to_pk(self.shortcode)
 
-    def format_caption(self) -> str:
+    def format_caption(self, custom_caption: str | None = None) -> str:
         """Format the Telegram caption in the exact requested style."""
-        return f"👤 @{self.username}\n🔗 {self.url}"
+        base = f"👤 @{self.username}\n🔗 {self.url}"
+        cleaned = (custom_caption or "").strip()
+        return f"{cleaned}\n{base}" if cleaned else base
