@@ -6,11 +6,14 @@ from unittest.mock import MagicMock
 import pytest
 
 from ig_reels_bot.instagram import (
+    AccountAccessError,
     InstagramFetcher,
     LoginWallError,
     extract_instagram_media_urls,
+    extract_instagram_share_urls,
     has_instagram_profile_url,
     parse_reels_from_html,
+    resolve_instagram_share_url,
 )
 
 
@@ -174,6 +177,7 @@ def test_extract_instagram_media_urls() -> None:
         "Check this https://www.instagram.com/reel/DhJB4UrBhPd/?igsh=abc "
         "and https://instagram.com/perfectunion/reels/DhB0GmzC8og/ "
         "plus https://m.instagram.com/p/Dg-z1PBBdG-/ "
+        "and share https://www.instagram.com/share/reel/BAJxyz123/ "
         "and duplicate https://www.instagram.com/reel/DhJB4UrBhPd/"
     )
     assert extract_instagram_media_urls(msg) == [
@@ -181,9 +185,64 @@ def test_extract_instagram_media_urls() -> None:
         ("https://www.instagram.com/reel/DhB0GmzC8og/", "DhB0GmzC8og", "perfectunion"),
         ("https://www.instagram.com/p/Dg-z1PBBdG-/", "Dg-z1PBBdG-", None),
     ]
+    assert extract_instagram_share_urls(msg) == [
+        "https://www.instagram.com/share/reel/BAJxyz123/",
+    ]
+
+
+def test_extract_instagram_share_urls_variants() -> None:
+    msg = (
+        "https://www.instagram.com/share/BAJabc99/?igsh=123 "
+        "and https://instagram.com/share/p/BAJdef77/"
+    )
+    assert extract_instagram_share_urls(msg) == [
+        "https://www.instagram.com/share/BAJabc99/",
+        "https://instagram.com/share/p/BAJdef77/",
+    ]
+
+
+def test_resolve_instagram_share_url_via_redirect_and_login_next() -> None:
+    # 1. Direct redirect to /reel/<shortcode>/
+    resp = MagicMock()
+    resp.history = []
+    resp.headers = {}
+    resp.url = "https://www.instagram.com/reel/DhB0GmzC8og/?igsh=123"
+    resp.text = ""
+    session = MagicMock()
+    session.get.return_value = resp
+    assert resolve_instagram_share_url(
+        "https://www.instagram.com/share/reel/BAJ123/", session=session
+    ) == ("https://www.instagram.com/reel/DhB0GmzC8og/", "DhB0GmzC8og", None)
+
+    # 2. Login redirect carrying ?next=https://www.instagram.com/reel/<shortcode>/
+    login_resp = MagicMock()
+    login_resp.history = []
+    login_resp.headers = {}
+    login_resp.url = (
+        "https://www.instagram.com/accounts/login/"
+        "?next=https%3A%2F%2Fwww.instagram.com%2Freel%2FDhJB4UrBhPd%2F"
+    )
+    login_resp.text = ""
+    session.get.return_value = login_resp
+    assert resolve_instagram_share_url(
+        "https://www.instagram.com/share/BAJ999/", session=session
+    ) == ("https://www.instagram.com/reel/DhJB4UrBhPd/", "DhJB4UrBhPd", None)
+
+    # 3. Unresolvable login wall raises AccountAccessError
+    dead_resp = MagicMock()
+    dead_resp.history = []
+    dead_resp.headers = {}
+    dead_resp.url = "https://www.instagram.com/accounts/login/"
+    dead_resp.text = "<html></html>"
+    session.get.return_value = dead_resp
+    with pytest.raises(AccountAccessError):
+        resolve_instagram_share_url(
+            "https://www.instagram.com/share/BAJdead/", session=session
+        )
 
 
 def test_has_instagram_profile_url() -> None:
     assert has_instagram_profile_url("https://www.instagram.com/perfectunion/") is True
     assert has_instagram_profile_url("https://www.instagram.com/perfectunion/reels/") is True
+    assert has_instagram_profile_url("https://www.instagram.com/share/BAJ123/") is False
     assert has_instagram_profile_url("https://www.instagram.com/reel/DhJB4UrBhPd/") is False

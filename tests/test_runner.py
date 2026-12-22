@@ -343,6 +343,84 @@ def test_pasted_link_error_notifies_owner_in_telegram(tmp_path: Path) -> None:
     assert any("Failed to process" in txt and "image post" in txt for txt in sent_texts)
 
 
+def test_pasted_share_link_resolves_downloads_and_posts(tmp_path: Path) -> None:
+    downloads_dir = tmp_path / "downloads"
+    downloads_dir.mkdir()
+    video_file = downloads_dir / "link_DhB0GmzC8og.mp4"
+    video_file.write_bytes(b"fake-mp4")
+
+    settings = Settings(
+        base_dir=tmp_path,
+        telegram_bot_token="123:abc",
+        telegram_chat_id="-100999",
+        telegram_admin_ids={1},
+        accounts_file=tmp_path / "accounts.txt",
+        state_file=tmp_path / "state.json",
+        downloads_dir=downloads_dir,
+        keep_downloads=False,
+    )
+    state = StateStore(settings.state_file)
+    tg = MagicMock()
+
+    pasted_reel = ReelInfo(
+        username="perfectunion", shortcode="DhB0GmzC8og", pk="4053750292004194848"
+    )
+    with (
+        patch(
+            "ig_reels_bot.runner.resolve_instagram_share_url",
+            return_value=("https://www.instagram.com/reel/DhB0GmzC8og/", "DhB0GmzC8og", None),
+        ) as mock_resolve,
+        patch(
+            "ig_reels_bot.runner.download_reel_from_url",
+            return_value=(pasted_reel, DownloadedVideo(path=video_file, width=1080, height=1920)),
+        ),
+    ):
+        _handle_command_message(
+            {
+                "chat": {"id": 1},
+                "from": {"id": 1},
+                "text": "https://www.instagram.com/share/reel/BAJxyz123/?igsh=abc",
+            },
+            settings,
+            state,
+            tg,
+        )
+
+    mock_resolve.assert_called_once()
+    tg.send_video.assert_called_once()
+    sent_texts = [call.args[0] for call in tg.send_message.call_args_list]
+    assert any("Posted to group" in txt for txt in sent_texts)
+    assert not video_file.exists()
+
+
+def test_unrecognized_instagram_link_replies_in_group_and_dm(tmp_path: Path) -> None:
+    settings = Settings(
+        base_dir=tmp_path,
+        telegram_bot_token="123:abc",
+        telegram_chat_id="-100999",
+        telegram_admin_ids={1},
+        accounts_file=tmp_path / "accounts.txt",
+        state_file=tmp_path / "state.json",
+        downloads_dir=tmp_path / "downloads",
+    )
+    state = StateStore(settings.state_file)
+    tg = MagicMock()
+
+    _handle_command_message(
+        {
+            "chat": {"id": -100999},
+            "from": {"id": 1},
+            "text": "https://www.instagram.com/stories/perfectunion/12345/",
+        },
+        settings,
+        state,
+        tg,
+    )
+
+    sent_texts = [call.args[0] for call in tg.send_message.call_args_list]
+    assert any("Unrecognized Instagram link" in txt for txt in sent_texts)
+
+
 def test_next_scheduled_run_fixed_hours() -> None:
     hours = [8, 16, 20]
     assert _next_scheduled_run(hours, datetime(2026, 12, 21, 7, 30)) == datetime(

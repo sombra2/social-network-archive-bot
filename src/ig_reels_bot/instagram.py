@@ -10,6 +10,7 @@ import re
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, unquote, urlparse
 
 import requests
 
@@ -35,8 +36,14 @@ _DOC_ID_RE = re.compile(
 )
 _MEDIA_URL_RE = re.compile(
     r"https?://(?:www\.|m\.)?instagram\.com/"
-    r"(?:([A-Za-z0-9._]+)/)?"
+    r"(?:(?!share/)([A-Za-z0-9._]+)/)?"
     r"(reel|reels|p|tv)/([A-Za-z0-9_-]+)/?"
+    r"(?:\?[^\s<>()]+)?",
+    re.IGNORECASE,
+)
+_SHARE_URL_RE = re.compile(
+    r"https?://(?:www\.|m\.)?instagram\.com/"
+    r"share/(?:(?:reel|reels|p|tv)/)?([A-Za-z0-9_-]+)/?"
     r"(?:\?[^\s<>()]+)?",
     re.IGNORECASE,
 )
@@ -44,7 +51,23 @@ _PROFILE_URL_RE = re.compile(
     r"https?://(?:www\.|m\.)?instagram\.com/([A-Za-z0-9._]+)/?(?:reels/?)?(?:\?[^\s<>()]+)?(?:\s|$)",
     re.IGNORECASE,
 )
-_NON_PROFILE_SEGMENTS = {"reel", "reels", "p", "tv", "stories", "explore", "accounts", "direct"}
+_CANONICAL_OR_OG_RE = re.compile(
+    r'(?:rel=["\']canonical["\']|property=["\']og:url["\'])\s+content=["\']([^"\']+)["\']'
+    r'|href=["\']([^"\']+)["\']\s+rel=["\']canonical["\']'
+    r'|content=["\']([^"\']+)["\']\s+property=["\']og:url["\']',
+    re.IGNORECASE,
+)
+_NON_PROFILE_SEGMENTS = {
+    "reel",
+    "reels",
+    "p",
+    "tv",
+    "share",
+    "stories",
+    "explore",
+    "accounts",
+    "direct",
+}
 
 _DEFAULT_REELS_DOC_ID = "29460803340213850"
 _IG_APP_ID = "936619743392459"
@@ -68,10 +91,23 @@ class AccountAccessError(InstagramFetchError):
     """Raised when an account is unavailable, private, age-gated, or login-walled."""
 
 
+def cookies_has_sessionid(cookies_file: Path | None) -> bool:
+    """Return True if `cookies_file` exists and contains a non-empty `sessionid` cookie."""
+    if not cookies_file or not cookies_file.exists():
+        return False
+    jar = http.cookiejar.MozillaCookieJar(str(cookies_file))
+    try:
+        jar.load(ignore_discard=True, ignore_expires=True)
+    except Exception:
+        return False
+    return any(c.name == "sessionid" and c.value for c in jar)
+
+
 def extract_instagram_media_urls(text: str) -> list[tuple[str, str, str | None]]:
-    """Extract normalized Instagram Reel/post URLs from arbitrary message text.
+    """Extract normalized direct Instagram Reel/post URLs from arbitrary message text.
 
     Returns a deduplicated list of `(normalized_url, shortcode, url_username)` tuples.
+    Share URLs (`/share/...`) are excluded here and handled by `extract_instagram_share_urls`.
     """
     results: list[tuple[str, str, str | None]] = []
     seen_codes: set[str] = set()
@@ -89,6 +125,107 @@ def extract_instagram_media_urls(text: str) -> list[tuple[str, str, str | None]]
         )
         results.append((normalized_url, shortcode, url_user))
     return results
+
+
+def extract_instagram_share_urls(text: str) -> list[str]:
+    """Extract Instagram `/share/...` URLs from message text."""
+    urls: list[str] = []
+    seen: set[str] = set()
+    for match in _SHARE_URL_RE.finditer(text):
+        clean_url = match.group(0).split("?", 1)[0].rstrip("/") + "/"
+        if clean_url not in seen:
+            seen.add(clean_url)
+            urls.append(clean_url)
+    return urls
+
+
+def _extract_media_from_url_or_next(candidate_url: str) -> tuple[str, str, str | None] | None:
+    """Match a direct media URL, including inside `/accounts/login/?next=...`."""
+    direct = extract_instagram_media_urls(candidate_url)
+    if direct:
+        return direct[0]
+    parsed = urlparse(candidate_url)
+    next_vals = parse_qs(parsed.query).get("next") or []
+    for raw_next in next_vals:
+        unquoted = unquote(raw_next)
+        direct = extract_instagram_media_urls(unquoted)
+        if direct:
+            return direct[0]
+    return None
+
+
+def resolve_instagram_share_url(
+    share_url: str,
+    *,
+    cookies_file: Path | None = None,
+    session: requests.Session | None = None,
+    timeout_seconds: float = 15.0,
+) -> tuple[str, str, str | None]:
+    """Resolve an Instagram `/share/...` URL to `(canonical_url, shortcode, url_username)`."""
+    sess = session or requests.Session()
+    if session is None and cookies_file and cookies_file.exists():
+        jar = http.cookiejar.MozillaCookieJar(str(cookies_file))
+        with contextlib.suppress(Exception):
+            jar.load(ignore_discard=True, ignore_expires=True)
+            sess.cookies.update(jar)
+
+    user_agents = [
+        _DEFAULT_HEADERS["User-Agent"],
+        (
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) "
+            "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1"
+        ),
+    ]
+    saw_login_wall = False
+
+    for ua in user_agents:
+        headers = {**_DEFAULT_HEADERS, "User-Agent": ua}
+        try:
+            resp = sess.get(
+                share_url,
+                headers=headers,
+                timeout=timeout_seconds,
+                allow_redirects=True,
+            )
+        except requests.RequestException as exc:
+            raise InstagramFetchError(
+                f"Network error resolving share link {share_url}: {exc}"
+            ) from exc
+
+        for hop in [*resp.history, resp]:
+            loc = hop.headers.get("location") or ""
+            for candidate in (getattr(hop, "url", "") or "", loc):
+                if not candidate:
+                    continue
+                if "/accounts/login" in candidate.lower():
+                    saw_login_wall = True
+                resolved = _extract_media_from_url_or_next(candidate)
+                if resolved:
+                    return resolved
+
+        for match in _CANONICAL_OR_OG_RE.finditer(resp.text):
+            href = match.group(1) or match.group(2) or match.group(3) or ""
+            resolved = _extract_media_from_url_or_next(href)
+            if resolved:
+                return resolved
+
+        embedded = extract_instagram_media_urls(resp.text.replace("\\/", "/"))
+        if embedded:
+            return embedded[0]
+
+    hint = ""
+    if not cookies_has_sessionid(cookies_file):
+        hint = (
+            " (note: cookies.txt has no active 'sessionid' cookie; re-export cookies.txt "
+            "with HttpOnly cookies from a logged-in Instagram session)"
+        )
+    if saw_login_wall:
+        raise AccountAccessError(
+            f"Instagram redirected share link {share_url} to login wall{hint}."
+        )
+    raise AccountAccessError(
+        f"Could not resolve share link {share_url} to a Reel/Post{hint}."
+    )
 
 
 def has_instagram_profile_url(text: str) -> bool:

@@ -16,6 +16,7 @@ from typing import Any
 import yt_dlp
 
 from .accounts import normalize_handle
+from .instagram import cookies_has_sessionid
 from .models import ReelInfo, shortcode_to_pk
 
 logger = logging.getLogger(__name__)
@@ -550,7 +551,17 @@ def _download_and_prepare(
         except ReelDownloadError:
             raise
         except Exception as exc:
-            raise ReelDownloadError(f"yt-dlp failed for {source_url}: {exc}") from exc
+            msg = f"yt-dlp failed for {source_url}: {exc}"
+            err_lower = str(exc).lower()
+            if any(
+                k in err_lower for k in ("empty media", "login", "cookies", "401", "403")
+            ) and not cookies_has_sessionid(cookies_file):
+                msg += (
+                    "\n\nNote: cookies.txt has no active 'sessionid' cookie, so Instagram "
+                    "blocks restricted/login-walled Reels. Re-export cookies.txt including "
+                    "HttpOnly cookies from a logged-in browser session."
+                )
+            raise ReelDownloadError(msg) from exc
 
         if video_path.stat().st_size > max_bytes and not smaller_spec:
             alt_spec = _select_smaller_format(info, max_bytes)

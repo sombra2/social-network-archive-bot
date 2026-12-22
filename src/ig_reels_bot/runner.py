@@ -23,7 +23,9 @@ from .instagram import (
     InstagramFetchError,
     LoginWallError,
     extract_instagram_media_urls,
+    extract_instagram_share_urls,
     has_instagram_profile_url,
+    resolve_instagram_share_url,
 )
 from .models import ReelInfo
 from .state import StateStore
@@ -104,30 +106,69 @@ def _handle_pasted_links(
     if not text:
         return False
 
-    links = extract_instagram_media_urls(text)
+    direct_links = extract_instagram_media_urls(text)
+    share_links = extract_instagram_share_urls(text)
     chat_id = (message.get("chat") or {}).get("id")
     is_dm = str(chat_id) != str(settings.telegram_chat_id)
 
-    if not links:
-        if has_instagram_profile_url(text) and is_dm:
+    if not direct_links and not share_links:
+        if has_instagram_profile_url(text):
             tg.send_message(
                 "That looks like an Instagram profile URL.\n"
-                "Use /add <handle_or_url> to follow it, or paste a Reel/Post link "
-                "(/reel/... or /p/...) to download and post it to the channel.",
+                "Use /add <handle_or_url> to follow it, or paste a Reel/Share link "
+                "(/reel/..., /share/..., or /p/...) to download and post it to the group.",
                 chat_id=chat_id,
                 disable_web_page_preview=True,
             )
             return True
+        if "instagram.com" in text.lower():
+            tg.send_message(
+                "⚠️ Unrecognized Instagram link.\n"
+                "Paste a /reel/..., /share/..., or /p/... link to download and post it, "
+                "or use /add @handle to follow an account.",
+                chat_id=chat_id,
+                disable_web_page_preview=True,
+            )
+            return True
+        if is_dm:
+            tg.send_message(
+                "Paste an Instagram Reel/Share link to download and post it to the group, "
+                "or send /help for commands.",
+                chat_id=chat_id,
+            )
         return False
 
+    total_links = len(direct_links) + len(share_links)
     if is_dm:
-        noun = "link" if len(links) == 1 else f"{len(links)} links"
+        noun = "link" if total_links == 1 else f"{total_links} links"
         tg.send_message(
-            f"⏳ Downloading {noun} and posting to channel...",
+            f"⏳ Downloading {noun} and posting to group...",
             chat_id=chat_id,
         )
 
-    for url, shortcode, url_username in links:
+    resolved_links: list[tuple[str, str, str | None]] = list(direct_links)
+    seen_codes = {code for _, code, _ in resolved_links}
+
+    for share_url in share_links:
+        try:
+            canon_url, shortcode, url_username = resolve_instagram_share_url(
+                share_url,
+                cookies_file=settings.cookies_file,
+            )
+            logger.info("Resolved share link %s -> %s", share_url, canon_url)
+            if shortcode not in seen_codes:
+                seen_codes.add(shortcode)
+                resolved_links.append((canon_url, shortcode, url_username))
+        except (InstagramFetchError, Exception) as exc:
+            logger.error("Failed resolving share link %s: %s", share_url, exc)
+            with contextlib.suppress(TelegramAPIError, Exception):
+                tg.send_message(
+                    f"❌ Failed to process {share_url}:\n{exc}",
+                    chat_id=chat_id,
+                    disable_web_page_preview=True,
+                )
+
+    for url, shortcode, url_username in resolved_links:
         video_path: Path | None = None
         try:
             reel, downloaded = download_reel_from_url(
@@ -149,10 +190,10 @@ def _handle_pasted_links(
                 duration=downloaded.duration,
             )
             state.mark_posted(reel)
-            logger.info("Posted pasted link to Telegram channel: %s", reel.format_caption())
+            logger.info("Posted pasted link to Telegram group: %s", reel.format_caption())
             if is_dm:
                 tg.send_message(
-                    f"✅ Posted to channel:\n{reel.format_caption()}",
+                    f"✅ Posted to group:\n{reel.format_caption()}",
                     chat_id=chat_id,
                     disable_web_page_preview=True,
                 )

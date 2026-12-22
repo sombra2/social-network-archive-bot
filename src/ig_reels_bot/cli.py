@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import logging.handlers
 import sys
 from pathlib import Path
 
@@ -14,13 +15,20 @@ from .state import StateStore
 from .telegram_client import TelegramClient
 
 
-def _configure_logging(level_name: str) -> None:
+def _configure_logging(level_name: str, log_file: Path | None = None) -> None:
     level = getattr(logging, level_name.upper(), logging.INFO)
-    logging.basicConfig(
-        level=level,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    fmt = logging.Formatter(
+        "%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
+    handlers: list[logging.Handler] = [logging.StreamHandler()]
+    if log_file is not None:
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        # WatchedFileHandler automatically reopens the log if cloud-sync replaces its inode.
+        handlers = [logging.handlers.WatchedFileHandler(log_file, encoding="utf-8")]
+    for h in handlers:
+        h.setFormatter(fmt)
+    logging.basicConfig(level=level, handlers=handlers, force=True)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -96,7 +104,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     settings = Settings.from_env(base_dir=args.base_dir)
-    _configure_logging(settings.log_level)
+    listener_log = (
+        (settings.base_dir / "logs" / "listener.log") if args.command == "listen" else None
+    )
+    _configure_logging(settings.log_level, log_file=listener_log)
     state = StateStore(settings.state_file)
 
     if args.command == "add":
