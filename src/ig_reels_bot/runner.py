@@ -418,6 +418,8 @@ def process_pending_commands(
         updates = tg.get_updates(offset=state.telegram_update_offset, timeout=timeout)
     except (TelegramAPIError, Exception) as exc:
         logger.warning("Telegram getUpdates error: %s", exc)
+        if timeout > 0:
+            time.sleep(5)
         return []
 
     check_requesters: list[int | str] = []
@@ -492,6 +494,37 @@ def run_check_cycle(
         return _check_accounts(settings, state, accounts, ig, tg, dry_run=dry_run)
 
 
+def _notify_session_blocked(
+    settings: Settings,
+    state: StateStore,
+    tg: TelegramClient | None,
+    reason: str,
+) -> None:
+    """Alert the bot admin(s) once when Instagram blocks sweeps with a challenge/login wall."""
+    if tg is None or state.session_alert_sent:
+        return
+    recipients: list[int | str] = (
+        sorted(settings.telegram_admin_ids)
+        if settings.telegram_admin_ids
+        else [settings.telegram_chat_id]
+    )
+    msg = (
+        "⚠️ Instagram session needs attention: "
+        f"{reason}\n\n"
+        "Scheduled account sweeps are paused until cookies.txt is refreshed "
+        "(open Instagram in your browser, complete any verification/login check, "
+        "and re-export cookies.txt).\n"
+        "Pasting public /reel/ or /share/ links directly still works without cookies."
+    )
+    sent = False
+    for chat_id in recipients:
+        with contextlib.suppress(TelegramAPIError, Exception):
+            tg.send_message(msg, chat_id=chat_id, disable_web_page_preview=True)
+            sent = True
+    if sent:
+        state.session_alert_sent = True
+
+
 def _check_accounts(
     settings: Settings,
     state: StateStore,
@@ -514,17 +547,21 @@ def _check_accounts(
         try:
             reels = ig.fetch_reels(username)
             consecutive_login_walls = 0
+            if state.session_alert_sent:
+                state.session_alert_sent = False
         except LoginWallError as exc:
             logger.warning("Skipping @%s: %s", username, exc)
             summary.errors[username] = str(exc)
             consecutive_login_walls += 1
-            if consecutive_login_walls >= 2 and idx + 1 < len(accounts):
-                logger.error(
-                    "Instagram enforced a login wall on %d consecutive accounts; "
-                    "stopping cycle early to avoid IP rate-limit escalation.",
-                    consecutive_login_walls,
-                )
-                break
+            if consecutive_login_walls >= 2:
+                _notify_session_blocked(settings, state, tg, str(exc))
+                if idx + 1 < len(accounts):
+                    logger.error(
+                        "Instagram enforced a login wall on %d consecutive accounts; "
+                        "stopping cycle early to avoid IP rate-limit escalation.",
+                        consecutive_login_walls,
+                    )
+                    break
             continue
         except AccountAccessError as exc:
             consecutive_login_walls = 0

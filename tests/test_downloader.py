@@ -315,3 +315,61 @@ def test_download_reel_raises_when_duration_too_long_to_compress(tmp_path: Path)
 
     # Temp dir cleaned up automatically; nothing left behind in downloads_dir
     assert list(downloads_dir.iterdir()) == []
+
+
+def test_download_reel_retries_anonymously_when_cookies_fail_with_html(tmp_path: Path) -> None:
+    import yt_dlp
+
+    downloads_dir = tmp_path / "downloads"
+    cookies_file = tmp_path / "cookies.txt"
+    cookies_file.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+    reel = ReelInfo(username="perfectunion", shortcode="DfJoJ-QJTV3", pk="123")
+    seen_cookiefiles: list[object] = []
+
+    class FakeYDL:
+        def __init__(self, opts: dict[str, object]) -> None:
+            self.opts = opts
+            seen_cookiefiles.append(opts.get("cookiefile"))
+
+        def __enter__(self) -> FakeYDL:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def extract_info(self, _url: str, download: bool = True) -> dict[str, object]:
+            if self.opts.get("cookiefile"):
+                raise yt_dlp.utils.DownloadError(
+                    'ERROR: [Instagram] DfJoJ-QJTV3: Failed to parse JSON '
+                    '(caused by JSONDecodeError("Expecting value in \'<!DOCTYPE \': '
+                    'line 1 column 1 (char 0)"))'
+                )
+            if download:
+                out_file = Path(str(self.opts["outtmpl"]).replace("%(ext)s", "mp4"))
+                out_file.write_bytes(b"anon-video" * 100)
+            return {
+                "duration": 12.0,
+                "requested_formats": [{"format_id": "v1", "vcodec": "h264", "acodec": "mp4a"}],
+                "formats": [],
+            }
+
+        def process_ie_result(self, _info: dict[str, object], download: bool = True) -> None:
+            if download:
+                out_file = Path(str(self.opts["outtmpl"]).replace("%(ext)s", "mp4"))
+                out_file.write_bytes(b"anon-video" * 100)
+
+        def prepare_filename(self, _info: dict[str, object]) -> str:
+            return str(self.opts["outtmpl"]).replace("%(ext)s", "mp4")
+
+    with (
+        patch("ig_reels_bot.downloader.yt_dlp.YoutubeDL", FakeYDL),
+        patch("ig_reels_bot.downloader._probe_video", return_value=("h264", 720, 1280, 12)),
+    ):
+        result = download_reel(
+            reel,
+            downloads_dir=downloads_dir,
+            cookies_file=cookies_file,
+        )
+
+    assert seen_cookiefiles == [str(cookies_file), None]
+    assert result.path.exists()

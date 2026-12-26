@@ -243,6 +243,24 @@ def test_resolve_instagram_share_url_via_redirect_and_login_next() -> None:
 
 def test_has_instagram_profile_url() -> None:
     assert has_instagram_profile_url("https://www.instagram.com/perfectunion/") is True
+
+
+def test_fetcher_raises_login_wall_on_challenge_redirect() -> None:
+    resp = MagicMock()
+    resp.status_code = 302
+    resp.headers = {
+        "Location": (
+            "https://www.instagram.com/accounts/update_risky_contactpoint/"
+            "?challenge_context=abc&__coig_challenge_redirected=1"
+        )
+    }
+    resp.text = ""
+    session = MagicMock()
+    session.get.return_value = resp
+
+    fetcher = InstagramFetcher(session=session)
+    with pytest.raises(LoginWallError, match="challenge"):
+        fetcher.fetch_reels("perfectunion")
     assert has_instagram_profile_url("https://www.instagram.com/perfectunion/reels/") is True
     assert has_instagram_profile_url("https://www.instagram.com/share/BAJ123/") is False
     assert has_instagram_profile_url("https://www.instagram.com/reel/DhJB4UrBhPd/") is False

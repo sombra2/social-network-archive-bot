@@ -161,24 +161,43 @@ def resolve_instagram_share_url(
     session: requests.Session | None = None,
     timeout_seconds: float = 15.0,
 ) -> tuple[str, str, str | None]:
-    """Resolve an Instagram `/share/...` URL to `(canonical_url, shortcode, url_username)`."""
-    sess = session or requests.Session()
-    if session is None and cookies_file and cookies_file.exists():
-        jar = http.cookiejar.MozillaCookieJar(str(cookies_file))
-        with contextlib.suppress(Exception):
-            jar.load(ignore_discard=True, ignore_expires=True)
-            sess.cookies.update(jar)
+    """Resolve an Instagram `/share/...` URL to `(canonical_url, shortcode, url_username)`.
 
-    user_agents = [
-        _DEFAULT_HEADERS["User-Agent"],
-        (
-            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) "
-            "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1"
-        ),
-    ]
+    First tries link-preview crawler User-Agents without cookies (Instagram issues a
+    direct 302 redirect to `/reel/<shortcode>/` without touching or requiring an account
+    session), then falls back to browser User-Agents with optional cookies.
+    """
+    attempts: list[tuple[requests.Session, str]] = []
+    if session is not None:
+        attempts.extend([
+            (session, "facebookexternalhit/1.1"),
+            (session, _DEFAULT_HEADERS["User-Agent"]),
+        ])
+    else:
+        anon_sess = requests.Session()
+        attempts.extend([
+            (anon_sess, "facebookexternalhit/1.1"),
+            (anon_sess, "WhatsApp/2.23.20.0"),
+        ])
+        browser_sess = requests.Session()
+        if cookies_file and cookies_file.exists():
+            jar = http.cookiejar.MozillaCookieJar(str(cookies_file))
+            with contextlib.suppress(Exception):
+                jar.load(ignore_discard=True, ignore_expires=True)
+                browser_sess.cookies.update(jar)
+        attempts.extend([
+            (browser_sess, _DEFAULT_HEADERS["User-Agent"]),
+            (
+                browser_sess,
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) "
+                "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1",
+            ),
+        ])
+
     saw_login_wall = False
+    saw_challenge = False
 
-    for ua in user_agents:
+    for sess, ua in attempts:
         headers = {**_DEFAULT_HEADERS, "User-Agent": ua}
         try:
             resp = sess.get(
@@ -197,8 +216,20 @@ def resolve_instagram_share_url(
             for candidate in (getattr(hop, "url", "") or "", loc):
                 if not candidate:
                     continue
-                if "/accounts/login" in candidate.lower():
+                low = candidate.lower()
+                if "/accounts/login" in low:
                     saw_login_wall = True
+                if any(
+                    marker in low
+                    for marker in (
+                        "update_risky_contactpoint",
+                        "/challenge/",
+                        "/checkpoint",
+                        "__coig_challenge",
+                        "/accounts/suspended",
+                    )
+                ):
+                    saw_challenge = True
                 resolved = _extract_media_from_url_or_next(candidate)
                 if resolved:
                     return resolved
@@ -218,6 +249,11 @@ def resolve_instagram_share_url(
         hint = (
             " (note: cookies.txt has no active 'sessionid' cookie; re-export cookies.txt "
             "with HttpOnly cookies from a logged-in Instagram session)"
+        )
+    if saw_challenge:
+        raise AccountAccessError(
+            f"Instagram session hit a verification challenge while resolving {share_url}; "
+            "verify the account in Instagram and re-export cookies.txt."
         )
     if saw_login_wall:
         raise AccountAccessError(
@@ -378,11 +414,32 @@ def parse_reels_from_html(username: str, html: str) -> tuple[list[ReelInfo], boo
     return reels, bool(reels)
 
 
-def _is_login_redirect(resp: requests.Response) -> bool:
+def _redirect_block_reason(resp: requests.Response) -> str | None:
+    """Return a clear reason if `resp` redirects to an Instagram auth or challenge gate."""
     if resp.status_code not in (301, 302, 303, 307, 308):
-        return False
-    location = (resp.headers.get("location") or "").lower()
-    return "/accounts/login" in location or "is_from_rle" in location
+        return None
+    location = (resp.headers.get("location") or resp.headers.get("Location") or "").lower()
+    if any(
+        marker in location
+        for marker in (
+            "update_risky_contactpoint",
+            "/challenge/",
+            "/checkpoint",
+            "__coig_challenge",
+            "/accounts/suspended",
+        )
+    ):
+        return (
+            "Instagram requires account verification/checkpoint on the session in cookies.txt "
+            "(redirected to challenge). Open Instagram in your browser, complete the check, "
+            "and re-export cookies.txt."
+        )
+    if "/accounts/login" in location or "is_from_rle" in location:
+        return (
+            "redirected to Instagram login wall (/accounts/login/). "
+            "Provide or refresh IG_COOKIES_FILE (cookies.txt) from a logged-in session."
+        )
+    return None
 
 
 class InstagramFetcher:
@@ -526,7 +583,7 @@ class InstagramFetcher:
             timeout=self.timeout_seconds,
             allow_redirects=False,
         )
-        if _is_login_redirect(resp) or resp.status_code in (401, 403):
+        if _redirect_block_reason(resp) is not None or resp.status_code in (401, 403):
             raise LoginWallError(
                 f"Instagram session cookie expired or rejected for @{username}; "
                 "re-export cookies.txt."
@@ -578,11 +635,8 @@ class InstagramFetcher:
         reels_url = f"https://www.instagram.com/{username}/reels/"
         resp = self._get_with_retry(reels_url, allow_redirects=False)
 
-        if _is_login_redirect(resp):
-            raise LoginWallError(
-                f"@{username} redirected to Instagram login wall (/accounts/login/). "
-                "Provide or refresh IG_COOKIES_FILE (cookies.txt) from a logged-in session."
-            )
+        if (block_reason := _redirect_block_reason(resp)) is not None:
+            raise LoginWallError(f"@{username}: {block_reason}")
 
         if resp.status_code == 404:
             raise AccountAccessError(f"Instagram account @{username} returned 404 Not Found.")
@@ -604,11 +658,8 @@ class InstagramFetcher:
             profile_resp = self._get_with_retry(
                 f"https://www.instagram.com/{username}/", allow_redirects=False
             )
-            if _is_login_redirect(profile_resp):
-                raise LoginWallError(
-                    f"@{username} redirected to Instagram login wall (/accounts/login/). "
-                    "Provide or refresh IG_COOKIES_FILE (cookies.txt) from a logged-in session."
-                )
+            if (profile_reason := _redirect_block_reason(profile_resp)) is not None:
+                raise LoginWallError(f"@{username}: {profile_reason}")
             if profile_resp.status_code == 200:
                 profile_reels, profile_found = parse_reels_from_html(username, profile_resp.text)
                 user_found = user_found or profile_found

@@ -481,6 +481,62 @@ def _resolve_username_from_info(
     return "instagram"
 
 
+def _extract_and_download(
+    source_url: str,
+    shortcode: str,
+    ydl_opts: dict[str, object],
+    max_bytes: int,
+    max_video_mb: float,
+) -> tuple[dict[str, Any], Path, bool]:
+    """Run yt-dlp metadata inspection and download, returning `(info, path, used_smaller)`."""
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        raw_info = ydl.extract_info(source_url, download=False)
+        if not isinstance(raw_info, dict):
+            raise ReelDownloadError(f"yt-dlp returned empty metadata for {source_url}")
+        info = _pick_video_entry(raw_info, source_url)
+
+        est_bytes = _requested_size_estimate(info)
+        smaller_spec: str | None = None
+        if est_bytes is not None and est_bytes > max_bytes:
+            smaller_spec = _select_smaller_format(info, max_bytes)
+            if smaller_spec:
+                logger.info(
+                    "Default format for %s estimated at %.1f MB (> %.1f MB); "
+                    "selecting smaller stream %s",
+                    shortcode,
+                    est_bytes / (1024 * 1024),
+                    max_video_mb,
+                    smaller_spec,
+                )
+                capped_opts = dict(ydl_opts)
+                capped_opts["format"] = smaller_spec
+                with yt_dlp.YoutubeDL(capped_opts) as capped_ydl:
+                    dl_raw = capped_ydl.extract_info(
+                        info.get("webpage_url") or source_url, download=True
+                    )
+                    dl_info = _pick_video_entry(dl_raw, source_url)
+                    return dl_info, _resolve_downloaded_path(capped_ydl, dl_info), True
+        ydl.process_ie_result(info, download=True)
+        return info, _resolve_downloaded_path(ydl, info), False
+
+
+def _should_retry_without_cookies(exc: Exception) -> bool:
+    err = str(exc).lower()
+    return any(
+        marker in err
+        for marker in (
+            "expecting value in '<!doctype",
+            "failed to parse json",
+            "empty media",
+            "login",
+            "cookies",
+            "challenge",
+            "401",
+            "403",
+        )
+    )
+
+
 def _download_and_prepare(
     source_url: str,
     file_stem: str,
@@ -510,60 +566,50 @@ def _download_and_prepare(
             "noplaylist": True,
             "retries": 3,
         }
-        if cookies_file and cookies_file.exists():
+        has_cookies = bool(cookies_file and cookies_file.exists())
+        if has_cookies:
             ydl_opts["cookiefile"] = str(cookies_file)
 
         try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                raw_info = ydl.extract_info(source_url, download=False)
-                if not isinstance(raw_info, dict):
-                    raise ReelDownloadError(f"yt-dlp returned empty metadata for {source_url}")
-                info = _pick_video_entry(raw_info, source_url)
-
-                est_bytes = _requested_size_estimate(info)
-                smaller_spec: str | None = None
-                if est_bytes is not None and est_bytes > max_bytes:
-                    smaller_spec = _select_smaller_format(info, max_bytes)
-                    if smaller_spec:
-                        logger.info(
-                            "Default format for %s estimated at %.1f MB (> %.1f MB); "
-                            "selecting smaller stream %s",
-                            shortcode,
-                            est_bytes / (1024 * 1024),
-                            max_video_mb,
-                            smaller_spec,
-                        )
-                        capped_opts = dict(ydl_opts)
-                        capped_opts["format"] = smaller_spec
-                        with yt_dlp.YoutubeDL(capped_opts) as capped_ydl:
-                            dl_raw = capped_ydl.extract_info(
-                                info.get("webpage_url") or source_url, download=True
-                            )
-                            dl_info = _pick_video_entry(dl_raw, source_url)
-                            video_path = _resolve_downloaded_path(capped_ydl, dl_info)
-                            info = dl_info
-                    else:
-                        ydl.process_ie_result(info, download=True)
-                        video_path = _resolve_downloaded_path(ydl, info)
-                else:
-                    ydl.process_ie_result(info, download=True)
-                    video_path = _resolve_downloaded_path(ydl, info)
+            info, video_path, used_smaller = _extract_and_download(
+                source_url, shortcode, ydl_opts, max_bytes, max_video_mb
+            )
         except ReelDownloadError:
             raise
         except Exception as exc:
-            msg = f"yt-dlp failed for {source_url}: {exc}"
-            err_lower = str(exc).lower()
-            if any(
-                k in err_lower for k in ("empty media", "login", "cookies", "401", "403")
-            ) and not cookies_has_sessionid(cookies_file):
-                msg += (
-                    "\n\nNote: cookies.txt has no active 'sessionid' cookie, so Instagram "
-                    "blocks restricted/login-walled Reels. Re-export cookies.txt including "
-                    "HttpOnly cookies from a logged-in browser session."
+            if has_cookies and _should_retry_without_cookies(exc):
+                logger.warning(
+                    "yt-dlp failed with cookies for %s (%s); retrying anonymously...",
+                    source_url,
+                    exc,
                 )
-            raise ReelDownloadError(msg) from exc
+                anon_opts = {k: v for k, v in ydl_opts.items() if k != "cookiefile"}
+                try:
+                    info, video_path, used_smaller = _extract_and_download(
+                        source_url, shortcode, anon_opts, max_bytes, max_video_mb
+                    )
+                    ydl_opts = anon_opts
+                except ReelDownloadError:
+                    raise
+                except Exception as anon_exc:
+                    msg = f"yt-dlp failed for {source_url}: {anon_exc}"
+                    if not cookies_has_sessionid(cookies_file):
+                        msg += (
+                            "\n\nNote: cookies.txt has no active 'sessionid' cookie, so "
+                            "Instagram blocks restricted/login-walled Reels."
+                        )
+                    raise ReelDownloadError(msg) from anon_exc
+            else:
+                msg = f"yt-dlp failed for {source_url}: {exc}"
+                if _should_retry_without_cookies(exc) and not cookies_has_sessionid(cookies_file):
+                    msg += (
+                        "\n\nNote: cookies.txt has no active 'sessionid' cookie, so Instagram "
+                        "blocks restricted/login-walled Reels. Re-export cookies.txt including "
+                        "HttpOnly cookies from a logged-in browser session."
+                    )
+                raise ReelDownloadError(msg) from exc
 
-        if video_path.stat().st_size > max_bytes and not smaller_spec:
+        if video_path.stat().st_size > max_bytes and not used_smaller:
             alt_spec = _select_smaller_format(info, max_bytes)
             if alt_spec:
                 video_path.unlink(missing_ok=True)

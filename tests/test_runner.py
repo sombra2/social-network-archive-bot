@@ -13,9 +13,11 @@ from ig_reels_bot.runner import (
     _handle_command_message,
     _next_scheduled_run,
     _nonblocking_lock,
+    process_pending_commands,
     run_check_cycle,
 )
 from ig_reels_bot.state import StateStore
+from ig_reels_bot.telegram_client import TelegramAPIError
 
 
 def test_caption_format() -> None:
@@ -522,3 +524,63 @@ def test_next_scheduled_run_fixed_hours() -> None:
     assert _next_scheduled_run(hours, datetime(2026, 12, 21, 20, 5)) == datetime(
         2026, 12, 22, 8, 0
     )
+
+
+def test_session_blocked_alerts_once_and_resets_on_recovery(tmp_path: Path) -> None:
+    accounts_file = tmp_path / "accounts.txt"
+    accounts_file.write_text("@acct1\n@acct2\n@acct3\n", encoding="utf-8")
+    settings = Settings(
+        base_dir=tmp_path,
+        telegram_bot_token="123:abc",
+        telegram_chat_id="-100999",
+        telegram_admin_ids={1},
+        accounts_file=accounts_file,
+        state_file=tmp_path / "state.json",
+        downloads_dir=tmp_path / "downloads",
+        request_delay_seconds=0.0,
+    )
+    state = StateStore(settings.state_file)
+    fetcher = MagicMock()
+    fetcher.fetch_reels.side_effect = LoginWallError("Instagram challenge redirect")
+    tg = MagicMock()
+
+    summary1 = run_check_cycle(settings, state, fetcher=fetcher, telegram=tg)
+    assert summary1.checked == 2
+    assert state.session_alert_sent is True
+    tg.send_message.assert_called_once()
+    assert tg.send_message.call_args.kwargs["chat_id"] == 1
+    assert "session needs attention" in tg.send_message.call_args.args[0]
+
+    # Second blocked cycle does not spam Telegram again
+    tg.send_message.reset_mock()
+    summary2 = run_check_cycle(settings, state, fetcher=fetcher, telegram=tg)
+    assert summary2.checked == 2
+    tg.send_message.assert_not_called()
+
+    # Successful fetch clears session_alert_sent so future outages alert again
+    fetcher.fetch_reels.side_effect = None
+    fetcher.fetch_reels.return_value = []
+    run_check_cycle(settings, state, fetcher=fetcher, telegram=tg)
+    assert state.session_alert_sent is False
+
+
+def test_process_pending_commands_sleeps_on_error_only_when_polling(tmp_path: Path) -> None:
+    settings = Settings(
+        base_dir=tmp_path,
+        telegram_bot_token="123:abc",
+        telegram_chat_id="-100999",
+        telegram_admin_ids={1},
+        accounts_file=tmp_path / "accounts.txt",
+        state_file=tmp_path / "state.json",
+        downloads_dir=tmp_path / "downloads",
+    )
+    state = StateStore(settings.state_file)
+    tg = MagicMock()
+    tg.get_updates.side_effect = TelegramAPIError("502 Bad Gateway")
+
+    with patch("ig_reels_bot.runner.time.sleep") as mock_sleep:
+        assert process_pending_commands(settings, state, tg, timeout=0) == []
+        mock_sleep.assert_not_called()
+
+        assert process_pending_commands(settings, state, tg, timeout=30) == []
+        mock_sleep.assert_called_once_with(5)

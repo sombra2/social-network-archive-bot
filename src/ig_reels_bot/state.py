@@ -42,6 +42,7 @@ class StateStore:
                 "accounts": {},
                 "pending_links": {},
                 "recent_shortcodes": [],
+                "session_alert_sent": False,
                 "telegram_update_offset": 0,
             }
         try:
@@ -53,11 +54,13 @@ class StateStore:
                 "accounts": {},
                 "pending_links": {},
                 "recent_shortcodes": [],
+                "session_alert_sent": False,
                 "telegram_update_offset": 0,
             }
         raw.setdefault("accounts", {})
         raw.setdefault("pending_links", {})
         raw.setdefault("recent_shortcodes", [])
+        raw.setdefault("session_alert_sent", False)
         raw.setdefault("telegram_update_offset", 0)
         return raw
 
@@ -189,6 +192,20 @@ class StateStore:
             pending = data.get("pending_links")
             if isinstance(pending, dict):
                 pending.pop(f"{chat_id}:{user_id}", None)
+
+        self._mutate(_update)
+
+    @property
+    def session_alert_sent(self) -> bool:
+        self.reload()
+        return bool(self._data.get("session_alert_sent", False))
+
+    @session_alert_sent.setter
+    def session_alert_sent(self, value: bool) -> None:
+        flag = bool(value)
+
+        def _update(data: dict[str, Any]) -> None:
+            data["session_alert_sent"] = flag
 
         self._mutate(_update)
 
