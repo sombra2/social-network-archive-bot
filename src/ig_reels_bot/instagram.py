@@ -640,18 +640,29 @@ class InstagramFetcher:
 
         if resp.status_code == 404:
             raise AccountAccessError(f"Instagram account @{username} returned 404 Not Found.")
-        if resp.status_code != 200:
+
+        reels: list[ReelInfo] = []
+        user_found = False
+        if resp.status_code in (301, 302, 303, 307, 308):
+            location = (resp.headers.get("location") or resp.headers.get("Location") or "").strip()
+            target_path = urlparse(location).path.strip("/").lower()
+            if target_path != username.lower():
+                loc_note = f" (-> {location})" if location else ""
+                raise InstagramFetchError(
+                    f"Unexpected HTTP {resp.status_code} fetching @{username}/reels/{loc_note}."
+                )
+        elif resp.status_code != 200:
             raise InstagramFetchError(
                 f"Unexpected HTTP {resp.status_code} fetching @{username}/reels/."
             )
+        else:
+            reels, user_found = parse_reels_from_html(username, resp.text)
+            if reels:
+                return sorted(reels, key=lambda r: r.pk_int, reverse=True)
 
-        reels, user_found = parse_reels_from_html(username, resp.text)
-        if reels:
-            return sorted(reels, key=lambda r: r.pk_int, reverse=True)
-
-        gql_reels = self._fetch_graphql_reels(username, resp.text)
-        if gql_reels is not None:
-            return sorted(gql_reels, key=lambda r: r.pk_int, reverse=True)
+            gql_reels = self._fetch_graphql_reels(username, resp.text)
+            if gql_reels is not None:
+                return sorted(gql_reels, key=lambda r: r.pk_int, reverse=True)
 
         # Fallback to profile main page (covers accounts whose Reels appear in timeline)
         if not user_found:

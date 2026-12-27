@@ -10,7 +10,6 @@ export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
 mkdir -p "$REPO_DIR/logs" "$REPO_DIR/data"
 PID_FILE="$REPO_DIR/data/listener.pid"
 LOG_FILE="$REPO_DIR/logs/listener.log"
-BOOT_LOG="$REPO_DIR/logs/listener_boot.log"
 
 if [[ -f "$PID_FILE" ]]; then
   EXISTING_PID="$(tr -d '[:space:]' < "$PID_FILE" || true)"
@@ -26,4 +25,6 @@ if [[ -f "$LOG_FILE" ]] && [[ "$(wc -c < "$LOG_FILE")" -gt 2097152 ]]; then
   mv "$LOG_FILE" "${LOG_FILE}.1"
 fi
 
-nohup "$REPO_DIR/scripts/run_listener.sh" </dev/null > "$BOOT_LOG" 2>&1 &
+# bot.py listen logs to logs/listener.log via WatchedFileHandler; keep stdio off OneDrive
+# so cloud-sync file eviction cannot leave FDs pointing at FileProvider's wharf/delete/.
+nohup "$REPO_DIR/scripts/run_listener.sh" </dev/null >/dev/null 2>&1 &

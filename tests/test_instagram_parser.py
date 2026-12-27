@@ -243,6 +243,9 @@ def test_resolve_instagram_share_url_via_redirect_and_login_next() -> None:
 
 def test_has_instagram_profile_url() -> None:
     assert has_instagram_profile_url("https://www.instagram.com/perfectunion/") is True
+    assert has_instagram_profile_url("https://www.instagram.com/perfectunion/reels/") is True
+    assert has_instagram_profile_url("https://www.instagram.com/share/BAJ123/") is False
+    assert has_instagram_profile_url("https://www.instagram.com/reel/DhJB4UrBhPd/") is False
 
 
 def test_fetcher_raises_login_wall_on_challenge_redirect() -> None:
@@ -261,6 +264,29 @@ def test_fetcher_raises_login_wall_on_challenge_redirect() -> None:
     fetcher = InstagramFetcher(session=session)
     with pytest.raises(LoginWallError, match="challenge"):
         fetcher.fetch_reels("perfectunion")
-    assert has_instagram_profile_url("https://www.instagram.com/perfectunion/reels/") is True
-    assert has_instagram_profile_url("https://www.instagram.com/share/BAJ123/") is False
-    assert has_instagram_profile_url("https://www.instagram.com/reel/DhJB4UrBhPd/") is False
+
+
+def test_fetcher_falls_back_to_profile_when_reels_tab_redirects_to_profile() -> None:
+    redir_resp = MagicMock()
+    redir_resp.status_code = 302
+    redir_resp.headers = {"Location": "https://www.instagram.com/thismustbe.fake/"}
+    redir_resp.text = ""
+
+    profile_html = _wrap_script(
+        {
+            "xdt_api__v1__clips__user__connection_v2": {
+                "edges": [{"node": {"media": {"code": "DhTebpwASjU", "pk": "987654321"}}}]
+            }
+        }
+    )
+    profile_resp = MagicMock()
+    profile_resp.status_code = 200
+    profile_resp.headers = {}
+    profile_resp.text = profile_html
+
+    session = MagicMock()
+    session.get.side_effect = [redir_resp, profile_resp]
+
+    fetcher = InstagramFetcher(session=session)
+    reels = fetcher.fetch_reels("thismustbe.fake")
+    assert [r.shortcode for r in reels] == ["DhTebpwASjU"]

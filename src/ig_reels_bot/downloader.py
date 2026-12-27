@@ -563,12 +563,17 @@ def _download_and_prepare(
             "outtmpl": out_template,
             "quiet": True,
             "no_warnings": True,
+            "noprogress": True,
             "noplaylist": True,
             "retries": 3,
         }
         has_cookies = bool(cookies_file and cookies_file.exists())
         if has_cookies:
-            ydl_opts["cookiefile"] = str(cookies_file)
+            # Copy cookies into local temp work_dir so yt-dlp's save_cookies() on
+            # exit never writes back into cloud-synced storage (e.g. OneDrive).
+            work_cookies = work_dir / "cookies.txt"
+            shutil.copy2(cookies_file, work_cookies)
+            ydl_opts["cookiefile"] = str(work_cookies)
 
         try:
             info, video_path, used_smaller = _extract_and_download(

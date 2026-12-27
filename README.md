@@ -244,6 +244,10 @@ ruff check src tests bot.py
 pytest -v
 ```
 
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md) for recent fixes and release history.
+
 ## License
 
 [MIT](LICENSE)

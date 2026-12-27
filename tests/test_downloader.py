@@ -371,5 +371,9 @@ def test_download_reel_retries_anonymously_when_cookies_fail_with_html(tmp_path:
             cookies_file=cookies_file,
         )
 
-    assert seen_cookiefiles == [str(cookies_file), None]
+    assert len(seen_cookiefiles) == 2
+    assert isinstance(seen_cookiefiles[0], str)
+    assert seen_cookiefiles[0] != str(cookies_file)
+    assert seen_cookiefiles[0].endswith("/cookies.txt")
+    assert seen_cookiefiles[1] is None
     assert result.path.exists()
